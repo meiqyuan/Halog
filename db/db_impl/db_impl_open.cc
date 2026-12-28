@@ -2404,13 +2404,22 @@ Status DBImpl::Open(const DBOptions& db_options, const std::string& dbname,
     preserve_info.Combine(cf.options);
   }
 
+  CompressionType vlog_compression = kNoCompression;
+  if (!column_families.empty()) {
+    vlog_compression = column_families[0].options.compression;
+  }
   auto impl = std::make_unique<DBImpl>(db_options, dbname, seq_per_batch,
-                                       batch_per_txn);
+                                       batch_per_txn, /*read_only=*/false,
+                                       vlog_compression);
   if (!impl->immutable_db_options_.info_log) {
     s = impl->init_logger_creation_s_;
     return s;
   } else {
     assert(impl->init_logger_creation_s_.ok());
+  }
+  // 阶段 5：VLogManager::Open 失败则阻止 DB 启动。
+  if (!impl->vlog_open_status_.ok()) {
+    return impl->vlog_open_status_;
   }
   s = impl->env_->CreateDirIfMissing(impl->immutable_db_options_.GetWalDir());
   if (s.ok()) {

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <deque>
 #include <string>
@@ -18,6 +19,7 @@
 #include "db/range_del_aggregator.h"
 #include "db/snapshot_checker.h"
 #include "options/cf_options.h"
+#include "rocksdb/ha_log_types.h"
 #include "rocksdb/compaction_filter.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -25,6 +27,9 @@ namespace ROCKSDB_NAMESPACE {
 class BlobFileBuilder;
 class BlobFetcher;
 class PrefetchBufferCollection;
+class VLogManager;
+class HotColdPredictor;
+class HaLogCostModel;
 
 // A wrapper of internal iterator whose purpose is to count how
 // many entries there are in the iterator.
@@ -213,7 +218,12 @@ class CompactionIterator {
       const std::atomic<bool>* shutting_down = nullptr,
       const std::shared_ptr<Logger> info_log = nullptr,
       const std::string* full_history_ts_low = nullptr,
-      std::optional<SequenceNumber> preserve_seqno_min = {});
+      std::optional<SequenceNumber> preserve_seqno_min = {},
+      VLogManager* vlog_manager = nullptr,
+      HotColdPredictor* predictor = nullptr,
+      HaLogCostModel* cost_model = nullptr, double remaining_wa = 1.0,
+      double cache_miss_rate = 0.0,
+      std::atomic<bool>* halog_demoted = nullptr);
 
   // Constructor with custom CompactionProxy, used for tests.
   CompactionIterator(InternalIterator* input, const Comparator* cmp,
@@ -235,7 +245,12 @@ class CompactionIterator {
                      const std::atomic<bool>* shutting_down = nullptr,
                      const std::shared_ptr<Logger> info_log = nullptr,
                      const std::string* full_history_ts_low = nullptr,
-                     std::optional<SequenceNumber> preserve_seqno_min = {});
+                     std::optional<SequenceNumber> preserve_seqno_min = {},
+                     VLogManager* vlog_manager = nullptr,
+                     HotColdPredictor* predictor = nullptr,
+                     HaLogCostModel* cost_model = nullptr,
+                     double remaining_wa = 1.0, double cache_miss_rate = 0.0,
+                     std::atomic<bool>* halog_demoted = nullptr);
 
   ~CompactionIterator();
 
@@ -503,6 +518,21 @@ class CompactionIterator {
 
   // Max seqno that can be zeroed out at last level (various reasons)
   const SequenceNumber preserve_seqno_after_ = kMaxSequenceNumber;
+
+  // --- HaLog (Hot-Aware Hybrid Log) ---
+  // 可选：用于在 Compaction 中识别 Pointer 并按需晋升为内联值。
+  VLogManager* vlog_manager_ = nullptr;
+  HotColdPredictor* predictor_ = nullptr;
+  // 代价模型与本次 Compaction 的上下文参数
+  HaLogCostModel* cost_model_ = nullptr;
+  double remaining_wa_ = 1.0;
+  double cache_miss_rate_ = 0.0;
+  // 热转冷发生时置 true，供 CompactionJob 在提交 MANIFEST 前刷盘 Cold Log
+  std::atomic<bool>* halog_demoted_ = nullptr;
+  // 保存从 vLog 读回并内联到输出 SST 的真实 value。
+  std::string halog_inline_value_;
+  // 保存热转冷编码后的 18B 指针。
+  std::string halog_cold_ptr_buf_;
 
   void AdvanceInputIter() { input_.Next(); }
 

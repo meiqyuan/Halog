@@ -98,6 +98,10 @@ LIB_SOURCES =                                                   \
   db/version_set.cc                                             \
   db/wal_edit.cc                                                \
   db/wal_manager.cc                                             \
+  db/ha_log_manager.cc                                          \
+  db/ha_log_types.cc                                            \
+  db/ha_log_predictor.cc                                        \
+  db/ha_log_cost_model.cc                                       \
   db/wide/wide_column_serialization.cc                          \
   db/wide/wide_columns.cc                                       \
   db/wide/wide_columns_helper.cc                                \
@@ -500,6 +504,7 @@ TEST_MAIN_SOURCES =                                                     \
   db/db_flush_test.cc                                                   \
   db/db_follower_test.cc						                                    \
   db/db_readonly_with_timestamp_test.cc                                 \
+  db/ha_log_test.cc                                                     \
   db/db_with_timestamp_basic_test.cc                                    \
   db/import_column_family_test.cc                                       \
   db/db_inplace_update_test.cc                                          \

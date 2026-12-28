@@ -57,6 +57,9 @@ class TableCache;
 class Version;
 class VersionEdit;
 class VersionSet;
+class VLogManager;
+class HotColdPredictor;
+class HaLogCostModel;
 
 class SubcompactionState;
 
@@ -166,7 +169,10 @@ class CompactionJob {
                 std::string full_history_ts_low = "", std::string trim_ts = "",
                 BlobFileCompletionCallback* blob_callback = nullptr,
                 int* bg_compaction_scheduled = nullptr,
-                int* bg_bottom_compaction_scheduled = nullptr);
+                int* bg_bottom_compaction_scheduled = nullptr,
+                VLogManager* vlog_manager = nullptr,
+                HotColdPredictor* predictor = nullptr,
+                HaLogCostModel* cost_model = nullptr);
 
   virtual ~CompactionJob();
 
@@ -493,6 +499,14 @@ class CompactionJob {
   // or updating it.
   int* bg_compaction_scheduled_;
   int* bg_bottom_compaction_scheduled_;
+
+  // --- HaLog (Hot-Aware Hybrid Log) ---
+  // 可选：用于在 CompactionIterator 中执行 Pointer 晋升。
+  VLogManager* vlog_manager_;
+  HotColdPredictor* predictor_;
+  HaLogCostModel* cost_model_;
+  // 本次 Compaction 是否发生过至少一次热转冷写入 Cold Log
+  std::atomic<bool> halog_demoted_{false};
 
   // Stores the sequence number to time mapping gathered from all input files
   // it also collects the smallest_seqno -> oldest_ancester_time from the SST.

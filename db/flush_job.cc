@@ -25,6 +25,9 @@
 #include "db/range_tombstone_fragmenter.h"
 #include "db/version_edit.h"
 #include "db/version_set.h"
+#include "db/ha_log_cost_model.h"
+#include "db/ha_log_manager.h"
+#include "db/ha_log_predictor.h"
 #include "file/file_util.h"
 #include "file/filename.h"
 #include "logging/event_logger.h"
@@ -36,6 +39,7 @@
 #include "port/port.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/ha_log_types.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/status.h"
 #include "rocksdb/table.h"
@@ -48,6 +52,167 @@
 #include "util/stop_watch.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+
+// HaLog Phase 6:
+// 包装一个 InternalIterator，在 Flush 过程中将 Hot vLog Pointer Inline 成真实 Value。
+// 若 hot_inline_failure 非空，当某条 Hot 指针 Read 失败时置为 true，调用方据此不删除对应 Hot Log 文件。
+class HaLogFlushIterator : public InternalIterator {
+ public:
+  HaLogFlushIterator(InternalIterator* base_iter, VLogManager* vlog_manager,
+                     bool* hot_inline_failure = nullptr,
+                     HotColdPredictor* predictor = nullptr,
+                     HaLogCostModel* cost_model = nullptr,
+                     double remaining_wa = 1.0,
+                     double cache_miss_rate =
+                         HaLogCostModel::kFallbackCacheMissRate)
+      : base_iter_(base_iter),
+        vlog_manager_(vlog_manager),
+        hot_inline_failure_(hot_inline_failure),
+        predictor_(predictor),
+        cost_model_(cost_model),
+        remaining_wa_(remaining_wa),
+        cache_miss_rate_(cache_miss_rate) {}
+
+  bool Valid() const override { return base_iter_->Valid(); }
+
+  void SeekToFirst() override {
+    base_iter_->SeekToFirst();
+    UpdateValue();
+  }
+
+  void SeekToLast() override {
+    base_iter_->SeekToLast();
+    UpdateValue();
+  }
+
+  void Seek(const Slice& k) override {
+    base_iter_->Seek(k);
+    UpdateValue();
+  }
+
+  void SeekForPrev(const Slice& k) override {
+    base_iter_->SeekForPrev(k);
+    UpdateValue();
+  }
+
+  void Next() override {
+    base_iter_->Next();
+    UpdateValue();
+  }
+
+  void Prev() override {
+    base_iter_->Prev();
+    UpdateValue();
+  }
+
+  Slice key() const override { return base_iter_->key(); }
+
+  Slice value() const override {
+    if (has_inlined_value_) {
+      return Slice(inline_value_);
+    }
+    return base_iter_->value();
+  }
+
+  Status status() const override { return base_iter_->status(); }
+
+  bool IsKeyPinned() const override { return base_iter_->IsKeyPinned(); }
+
+  bool IsValuePinned() const override {
+    // 返回 true 可以避免上层尝试复制 value，实际行为由 inline_value_ 的生命周期保证。
+    return true;
+  }
+
+  void SetPinnedItersMgr(PinnedIteratorsManager* mgr) override {
+    base_iter_->SetPinnedItersMgr(mgr);
+  }
+
+ private:
+  void UpdateValue() {
+    has_inlined_value_ = false;
+    inline_value_.clear();
+
+    if (!base_iter_->Valid() || vlog_manager_ == nullptr) {
+      return;
+    }
+
+    Slice raw_val = base_iter_->value();
+    if (!HaLogPointer::IsPointer(raw_val)) {
+      return;
+    }
+
+    HaLogPointer ptr;
+    Status decode_s = HaLogPointer::Decode(raw_val, &ptr);
+    if (!decode_s.ok()) {
+      // 解码失败同样视为本轮 Flush 存在未成功内联的 Hot 指针，避免误删对应 Hot Log 文件。
+      if (hot_inline_failure_ != nullptr) {
+        *hot_inline_failure_ = true;
+      }
+      decode_s.PermitUncheckedError();
+      return;
+    }
+
+    const bool is_hot_pointer = ptr.is_hot();
+    const Slice user_key = ExtractUserKey(base_iter_->key());
+    bool is_hot_now = false;
+    if (predictor_ != nullptr) {
+      if (cost_model_ != nullptr) {
+        uint16_t tau_down = 0;
+        uint16_t tau_up = 0;
+        cost_model_->ComputeThresholds(ptr.size, remaining_wa_,
+                                       cache_miss_rate_, &tau_down, &tau_up);
+        const uint16_t heat = predictor_->EstimateHeat(user_key);
+        is_hot_now = heat > tau_up;
+      } else {
+        is_hot_now = predictor_->IsHot(user_key);
+      }
+    }
+    // 二次重判：原本就是 Hot 指针，或者读热度预测已变热，则内联进 L0 SST；
+    // 否则保留 Cold 指针（Zero-Copy Flush）。
+    if (!is_hot_pointer && !is_hot_now) {
+      return;
+    }
+
+    std::string real_val;
+    Status s = vlog_manager_->Read(ptr, &real_val);
+    if (!s.ok()) {
+      // 读失败时，保守地保持 Pointer 写入 SST，避免破坏可用性；
+      // 但必须通知调用方不要删除该 Hot Log 文件，否则后续 Get 会报 No such file。
+      if (hot_inline_failure_ != nullptr) {
+        *hot_inline_failure_ = true;
+      }
+      s.PermitUncheckedError();
+      return;
+    }
+
+    // 将真实 Value 保存在本地 buffer 中，供 value() 返回。
+    inline_value_ = std::move(real_val);
+    has_inlined_value_ = true;
+
+    if (is_hot_pointer) {
+      // 标记这段 Hot vLog 数据已被 Inline，可参与后续 GC 判定。
+      vlog_manager_->OnInlined(ptr.size);
+
+      // Phase 9: 通知 VLogManager 该指针已被成功内联，释放对底层文件的物理引用
+      // 只有当所有指向该文件的 pointer 都被 inline 时，该文件才能被安全删除
+      vlog_manager_->OnHotValueInlined(ptr.file_id, ptr.size);
+    }
+  }
+
+  InternalIterator* base_iter_;
+  VLogManager* vlog_manager_;
+  bool* hot_inline_failure_;  // 可选：内联失败时置 true
+  HotColdPredictor* predictor_ = nullptr;
+  HaLogCostModel* cost_model_ = nullptr;
+  double remaining_wa_ = 1.0;
+  double cache_miss_rate_ = HaLogCostModel::kFallbackCacheMissRate;
+  std::string inline_value_;
+  bool has_inlined_value_ = false;
+};
+
+}  // namespace
 
 const char* GetFlushReasonString(FlushReason flush_reason) {
   switch (flush_reason) {
@@ -100,7 +265,9 @@ FlushJob::FlushJob(
     Env::Priority thread_pri, const std::shared_ptr<IOTracer>& io_tracer,
     std::shared_ptr<const SeqnoToTimeMapping> seqno_to_time_mapping,
     const std::string& db_id, const std::string& db_session_id,
-    std::string full_history_ts_low, BlobFileCompletionCallback* blob_callback)
+    std::string full_history_ts_low, BlobFileCompletionCallback* blob_callback,
+    VLogManager* vlog_manager, HotColdPredictor* predictor,
+    HaLogCostModel* cost_model)
     : dbname_(dbname),
       db_id_(db_id),
       db_session_id_(db_session_id),
@@ -132,7 +299,10 @@ FlushJob::FlushJob(
       clock_(db_options_.clock),
       full_history_ts_low_(std::move(full_history_ts_low)),
       blob_callback_(blob_callback),
-      seqno_to_time_mapping_(std::move(seqno_to_time_mapping)) {
+      seqno_to_time_mapping_(std::move(seqno_to_time_mapping)),
+      vlog_manager_(vlog_manager),
+      predictor_(predictor),
+      cost_model_(cost_model) {
   assert(job_context->snapshot_context_initialized);
   // Update the thread status to indicate flush.
   ReportStartedFlush();
@@ -941,6 +1111,40 @@ Status FlushJob::WriteLevel0Table() {
       ScopedArenaPtr<InternalIterator> iter(
           NewMergingIterator(&cfd_->internal_comparator(), memtables.data(),
                              static_cast<int>(memtables.size()), &arena));
+      // HaLog Phase 6：如果存在 VLogManager，则在 Flush 时将 Hot vLog Pointer Inline 成真实 Value。
+      std::unique_ptr<InternalIterator> halog_iter;
+      InternalIterator* effective_iter = iter.get();
+      if (vlog_manager_ != nullptr) {
+        // 每次 Flush 时重置失败标记，HaLogFlushIterator 内联失败时会将其置为 true。
+        had_hot_inline_failure_ = false;
+        double remaining_wa = 1.0;
+        double cache_miss_rate = HaLogCostModel::kFallbackCacheMissRate;
+        if (cost_model_ != nullptr) {
+          remaining_wa = HaLogCostModel::EstimateRemainingWriteAmplification(
+              0 /* flush 输出到 L0 */, cfd_->ioptions().num_levels);
+          if (stats_ != nullptr) {
+            const uint64_t cache_hits =
+                stats_->getTickerCount(BLOCK_CACHE_HIT);
+            const uint64_t cache_misses =
+                stats_->getTickerCount(BLOCK_CACHE_MISS);
+            if (cache_hits + cache_misses > 0) {
+              const double current_miss_rate =
+                  static_cast<double>(cache_misses) /
+                  static_cast<double>(cache_hits + cache_misses);
+              cache_miss_rate =
+                  cost_model_->UpdateCacheMissRate(current_miss_rate);
+            } else {
+              cache_miss_rate = cost_model_->GetCacheMissRate();
+            }
+          } else {
+            cache_miss_rate = cost_model_->GetCacheMissRate();
+          }
+        }
+        halog_iter.reset(new HaLogFlushIterator(
+            iter.get(), vlog_manager_, &had_hot_inline_failure_, predictor_,
+            cost_model_, remaining_wa, cache_miss_rate));
+        effective_iter = halog_iter.get();
+      }
       ROCKS_LOG_INFO(db_options_.info_log,
                      "[%s] [JOB %d] Level-0 flush table #%" PRIu64 ": started",
                      cfd_->GetName().c_str(), job_context_->job_id,
@@ -995,7 +1199,7 @@ Status FlushJob::WriteLevel0Table() {
               : std::min(earliest_snapshot_, preclude_last_level_min_seqno_));
       s = BuildTable(
           dbname_, versions_, db_options_, tboptions, file_options_,
-          cfd_->table_cache(), iter.get(), std::move(range_del_iters), &meta_,
+          cfd_->table_cache(), effective_iter, std::move(range_del_iters), &meta_,
           &blob_file_additions, job_context_->snapshot_seqs, earliest_snapshot_,
           job_context_->earliest_write_conflict_snapshot,
           job_context_->GetJobSnapshotSequence(),

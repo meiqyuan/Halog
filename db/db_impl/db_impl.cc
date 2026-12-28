@@ -40,6 +40,9 @@
 #include "db/external_sst_file_ingestion_job.h"
 #include "db/flush_job.h"
 #include "db/forward_iterator.h"
+#include "db/ha_log_cost_model.h"
+#include "db/ha_log_manager.h"
+#include "db/ha_log_predictor.h"
 #include "db/import_column_family_job.h"
 #include "db/job_context.h"
 #include "db/log_reader.h"
@@ -84,6 +87,7 @@
 #include "rocksdb/convenience.h"
 #include "rocksdb/db.h"
 #include "rocksdb/env.h"
+#include "rocksdb/ha_log_types.h"
 #include "rocksdb/merge_operator.h"
 #include "rocksdb/statistics.h"
 #include "rocksdb/stats_history.h"
@@ -167,7 +171,7 @@ void DumpSupportInfo(Logger* logger) {
 
 DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
                const bool seq_per_batch, const bool batch_per_txn,
-               bool read_only)
+               bool read_only, CompressionType vlog_compression)
     : dbname_(dbname),
       own_info_log_(options.info_log == nullptr),
       initial_db_options_(SanitizeOptions(dbname, options, read_only,
@@ -276,6 +280,19 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   if (write_buffer_manager_) {
     wbm_stall_.reset(new WBMStallInterface());
   }
+
+  // HaLog 阶段 5：VLogManager 必须正确打开，否则阻止 DB 启动（见 DBImpl::Open）。
+  vlog_manager_ =
+      std::make_unique<VLogManager>(env_, dbname_, vlog_compression);
+  vlog_open_status_ = vlog_manager_->Open();
+  if (!vlog_open_status_.ok()) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log.get(),
+                   "HaLog: failed to open vlog files: %s",
+                   vlog_open_status_.ToString().c_str());
+    vlog_manager_.reset();
+  }
+  predictor_ = std::make_unique<HotColdPredictor>();
+  cost_model_ = std::make_unique<HaLogCostModel>();
 }
 
 Status DBImpl::Resume() {
@@ -2682,6 +2699,106 @@ Status DBImpl::GetImpl(const ReadOptions& read_options, const Slice& key,
       PERF_COUNTER_ADD(get_read_bytes, size);
     }
 
+    // HaLog 阶段 3：若 value 是 Pointer，则解引用 vLog 返回真实值。
+    if (s.ok() && get_impl_options.get_value && get_impl_options.value &&
+        vlog_manager_ != nullptr) {
+      PinnableSlice* val = get_impl_options.value;
+      const Slice slice_val = *val;
+      if (HaLogPointer::IsPointer(slice_val)) {
+        HaLogPointer ptr;
+        Status decode_s = HaLogPointer::Decode(slice_val, &ptr);
+        if (!decode_s.ok()) {
+          s = decode_s;
+        } else {
+          std::string real_value;
+          Status read_s = vlog_manager_->Read(ptr, &real_value);
+          const bool is_missing_vlog_file =
+              read_s.IsNotFound() || read_s.IsPathNotFound() ||
+              read_s.ToString().find("No such file") != std::string::npos;
+
+          if (read_s.ok()) {
+            // 当前 PinnableSlice 可能已经 pinned 了底层 memtable/SST 的
+            // buffer，这里先 Reset 一下再用自有空间保存真实 value。
+            if (val->IsPinned()) {
+              val->Reset();
+            }
+            val->PinSelf(Slice(real_value));
+          } else if (is_missing_vlog_file && done && !skip_memtable) {
+            // MemTable 命中的是已被回收文件上的幽灵指针：降级为继续查 SST。
+            ROCKS_LOG_WARN(
+                immutable_db_options_.info_log.get(),
+                "HaLog: ghost pointer fallback for key %s (file_id=%u, "
+                "offset=%llu, size=%u); continue searching persisted levels",
+                key.ToString(true).c_str(), static_cast<unsigned>(ptr.file_id),
+                static_cast<unsigned long long>(ptr.offset),
+                static_cast<unsigned>(ptr.size));
+
+            if (val->IsPinned()) {
+              val->Reset();
+            }
+            if (val->GetSelf() != nullptr) {
+              val->GetSelf()->clear();
+            }
+
+            done = false;
+            s = Status::OK();
+
+            PERF_TIMER_GUARD(get_from_output_files_time);
+            sv->current->Get(
+                read_options, lkey, get_impl_options.value,
+                get_impl_options.columns, timestamp, &s, &merge_context,
+                &max_covering_tombstone_seq, &pinned_iters_mgr,
+                get_impl_options.get_value ? get_impl_options.value_found
+                                           : nullptr,
+                nullptr, nullptr,
+                get_impl_options.get_value ? get_impl_options.callback
+                                           : nullptr,
+                get_impl_options.get_value ? get_impl_options.is_blob_index
+                                           : nullptr,
+                get_impl_options.get_value);
+            RecordTick(stats_, MEMTABLE_MISS);
+
+            // 回退取回的值可能仍是一个 HaLogPointer，补做一次解引用。
+            if (s.ok()) {
+              const Slice fetched = *val;
+              if (HaLogPointer::IsPointer(fetched)) {
+                HaLogPointer ptr2;
+                Status decode_s2 = HaLogPointer::Decode(fetched, &ptr2);
+                if (!decode_s2.ok()) {
+                  s = decode_s2;
+                } else {
+                  std::string real_value2;
+                  Status read_s2 = vlog_manager_->Read(ptr2, &real_value2);
+                  if (!read_s2.ok()) {
+                    s = read_s2;
+                  } else {
+                    if (val->IsPinned()) {
+                      val->Reset();
+                    }
+                    val->PinSelf(Slice(real_value2));
+                  }
+                }
+              }
+            }
+          } else if (is_missing_vlog_file) {
+            // Hot Log file is gone, but we found a pointer.
+            // Treat as NotFound to avoid crashing the DB.
+            ROCKS_LOG_WARN(immutable_db_options_.info_log.get(),
+               "HaLog: Key %s points to missing log %u, treating as NotFound",
+               key.ToString(true).c_str(), (unsigned)ptr.file_id);
+            s = Status::NotFound();
+          } else {
+            s = read_s;
+          }
+        }
+      }
+    }
+
+    // 只要读成功返回（内联普通 Value 或指针解引用成功），都计入读热度。
+    if (s.ok() && predictor_ != nullptr) {
+      predictor_->RecordAccess(key);
+    }
+
     ReturnAndCleanupSuperVersion(cfd, sv);
 
     RecordInHistogram(stats_, BYTES_PER_READ, size);
@@ -3959,7 +4076,9 @@ Iterator* DBImpl::NewIterator(const ReadOptions& _read_options,
                              sv->mutable_cf_options, cfd->user_comparator(),
                              iter, sv->current, kMaxSequenceNumber,
                              /*read_callback=*/nullptr, /*active_mem=*/nullptr,
-                             cfh, /*expose_blob_index=*/false);
+                             cfh, /*expose_blob_index=*/false,
+                             /*arena=*/nullptr, vlog_manager_.get(),
+                             predictor_.get());
   } else {
     // Note: no need to consider the special case of
     // last_seq_same_as_publish_seq_==false since NewIterator is overridden in
@@ -4039,7 +4158,8 @@ ArenaWrappedDBIter* DBImpl::NewIteratorImpl(
   // that they are likely to be in the same cache line and/or page.
   return NewArenaWrappedDbIterator(
       env_, read_options, cfh, sv, snapshot, read_callback, this,
-      expose_blob_index, allow_refresh, /*allow_mark_memtable_for_flush=*/true);
+      expose_blob_index, allow_refresh, /*allow_mark_memtable_for_flush=*/true,
+      vlog_manager_.get(), predictor_.get());
 }
 
 std::unique_ptr<Iterator> DBImpl::NewCoalescingIterator(
@@ -4168,7 +4288,9 @@ Status DBImpl::NewIterators(
           cf_sv_pair.super_version->mutable_cf_options,
           cf_sv_pair.cfd->user_comparator(), iter,
           cf_sv_pair.super_version->current, kMaxSequenceNumber,
-          nullptr /*read_callback*/, /*active_mem=*/nullptr, cf_sv_pair.cfh));
+          nullptr /*read_callback*/, /*active_mem=*/nullptr, cf_sv_pair.cfh,
+          /*expose_blob_index=*/false, /*arena=*/nullptr, vlog_manager_.get(),
+          predictor_.get()));
     }
   } else {
     for (const auto& cf_sv_pair : cf_sv_pairs) {

@@ -22,6 +22,8 @@
 
 namespace ROCKSDB_NAMESPACE {
 class Version;
+class VLogManager;
+class HotColdPredictor;
 
 // This file declares the factory functions of DBIter, in its original form
 // or a wrapped form with class ArenaWrappedDBIter, which is defined here.
@@ -74,13 +76,16 @@ class DBIter final : public Iterator {
                          ReadOnlyMemTable* active_mem,
                          ColumnFamilyHandleImpl* cfh = nullptr,
                          bool expose_blob_index = false,
-                         Arena* arena = nullptr) {
+                         Arena* arena = nullptr,
+                         VLogManager* vlog_manager = nullptr,
+                         HotColdPredictor* predictor = nullptr) {
     void* mem = arena ? arena->AllocateAligned(sizeof(DBIter))
                       : operator new(sizeof(DBIter));
     DBIter* db_iter = new (mem)
         DBIter(env, read_options, ioptions, mutable_cf_options,
                user_key_comparator, internal_iter, version, sequence, arena,
-               read_callback, cfh, expose_blob_index, active_mem);
+               read_callback, cfh, expose_blob_index, active_mem,
+               vlog_manager, predictor);
     return db_iter;
   }
 
@@ -250,7 +255,8 @@ class DBIter final : public Iterator {
          InternalIterator* iter, const Version* version, SequenceNumber s,
          bool arena_mode, ReadCallback* read_callback,
          ColumnFamilyHandleImpl* cfh, bool expose_blob_index,
-         ReadOnlyMemTable* active_mem);
+         ReadOnlyMemTable* active_mem, VLogManager* vlog_manager,
+         HotColdPredictor* predictor);
 
   class BlobReader {
    public:
@@ -365,6 +371,11 @@ class DBIter final : public Iterator {
     wide_columns_.emplace_back(kDefaultWideColumnName, slice);
   }
 
+  // Resolve a HaLogPointer value into DBIter-owned halog_value_ storage.
+  // On success, *resolved_value points to raw value (or halog_value_).
+  // On failure, sets status_/valid_ and returns false.
+  bool ResolveHaLogValue(const Slice& raw_value, Slice* resolved_value);
+
   bool SetValueAndColumnsFromBlobImpl(const Slice& user_key,
                                       const Slice& blob_index);
   bool SetValueAndColumnsFromBlob(const Slice& user_key,
@@ -378,6 +389,7 @@ class DBIter final : public Iterator {
   void ResetValueAndColumns() {
     value_.clear();
     wide_columns_.clear();
+    halog_value_.clear();
   }
 
   void ResetBlobData() {
@@ -525,5 +537,9 @@ class DBIter final : public Iterator {
   bool allow_unprepared_value_;
   bool is_blob_;
   bool arena_mode_;
+  // HaLog: vLog 读/热度预测依赖与自有解引用缓冲
+  VLogManager* vlog_manager_ = nullptr;
+  HotColdPredictor* predictor_ = nullptr;
+  std::string halog_value_;
 };
 }  // namespace ROCKSDB_NAMESPACE

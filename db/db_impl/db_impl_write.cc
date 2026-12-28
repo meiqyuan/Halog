@@ -11,10 +11,14 @@
 #include "db/db_impl/db_impl.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
+#include "db/ha_log_manager.h"
+#include "db/ha_log_predictor.h"
+#include "db/write_batch_internal.h"
 #include "logging/logging.h"
 #include "memtable/wbwi_memtable.h"
 #include "monitoring/perf_context_imp.h"
 #include "options/options_helper.h"
+#include "rocksdb/ha_log_types.h"
 #include "test_util/sync_point.h"
 #include "util/cast_util.h"
 
@@ -420,6 +424,83 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
     return Status::InvalidArgument(
         "WriteOptions::disableWAL option is not supported if "
         "DBOptions::recycle_log_file_num > 0");
+  }
+
+  // --- HaLog (阶段 2): 写时分流 ---
+  // 将用户 WriteBatch 转换为 anchor_batch：Put 写入 vLog，WAL/MemTable 仅写入 Pointer。
+  // 若 vLog/预测器不可用，则降级为原始写入路径。
+  WriteBatch* user_batch = my_batch;
+  std::unique_ptr<WriteBatch> anchor_batch;
+  if (vlog_manager_ != nullptr && predictor_ != nullptr && user_batch->HasPut()) {
+    class HaLogAnchorHandler : public WriteBatch::Handler {
+     public:
+      HaLogAnchorHandler(VLogManager* vlog, HotColdPredictor* predictor,
+                         WriteBatch* anchor)
+          : vlog_(vlog), predictor_(predictor), anchor_(anchor) {}
+
+      Status PutCF(uint32_t cf, const Slice& key, const Slice& value) override {
+        const bool is_hot = predictor_->IsHot(key);
+        HaLogPointer ptr;
+        Status s = vlog_->Append(value, is_hot, &ptr);
+        if (!s.ok()) {
+          return s;
+        }
+        const std::string encoded = ptr.Encode();
+        return WriteBatchInternal::Put(anchor_, cf, key, Slice(encoded));
+      }
+
+      Status TimedPutCF(uint32_t cf, const Slice& key, const Slice& value,
+                        uint64_t write_time) override {
+        const bool is_hot = predictor_->IsHot(key);
+        HaLogPointer ptr;
+        Status s = vlog_->Append(value, is_hot, &ptr);
+        if (!s.ok()) {
+          return s;
+        }
+        const std::string encoded = ptr.Encode();
+        return WriteBatchInternal::TimedPut(anchor_, cf, key, Slice(encoded),
+                                            write_time);
+      }
+
+      Status DeleteCF(uint32_t cf, const Slice& key) override {
+        return WriteBatchInternal::Delete(anchor_, cf, key);
+      }
+
+      Status SingleDeleteCF(uint32_t cf, const Slice& key) override {
+        return WriteBatchInternal::SingleDelete(anchor_, cf, key);
+      }
+
+      Status DeleteRangeCF(uint32_t cf, const Slice& begin_key,
+                           const Slice& end_key) override {
+        return WriteBatchInternal::DeleteRange(anchor_, cf, begin_key, end_key);
+      }
+
+      Status MergeCF(uint32_t cf, const Slice& key,
+                     const Slice& value) override {
+        // 阶段 2 仅改造 Put；Merge 先保持原语义。
+        return WriteBatchInternal::Merge(anchor_, cf, key, value);
+      }
+
+      Status PutEntityCF(uint32_t /*cf*/, const Slice& /*key*/,
+                         const Slice& /*entity*/) override {
+        return Status::NotSupported(
+            "HaLog stage2 does not support PutEntity");
+      }
+
+     private:
+      VLogManager* const vlog_;
+      HotColdPredictor* const predictor_;
+      WriteBatch* const anchor_;
+    };
+
+    anchor_batch = std::make_unique<WriteBatch>();
+    HaLogAnchorHandler handler(vlog_manager_.get(), predictor_.get(),
+                               anchor_batch.get());
+    Status s = user_batch->Iterate(&handler);
+    if (!s.ok()) {
+      return s;
+    }
+    my_batch = anchor_batch.get();
   }
   // TODO: this use of operator bool on `tracer_` can avoid unnecessary lock
   // grabs but does not seem thread-safe.
@@ -2721,6 +2802,14 @@ Status DBImpl::SwitchMemtable(ColumnFamilyData* cfd, WriteContext* context,
 
   cfd->mem()->SetNextLogNumber(cur_wal_number_);
   assert(new_mem != nullptr);
+  
+  // Phase 8: [HaLog] MemTable 切换时轮换 Hot Log，但不再记录绑定关系
+  // 改为基于 Per-File Live Bytes 的绝对安全删除机制
+  if (vlog_manager_ && !cfd->mem()->IsEmpty()) {
+    // 轮换 Hot Log，准备给新 MemTable 使用
+    vlog_manager_->RotateHotLog(cur_wal_number_);
+  }
+  
   cfd->imm()->Add(cfd->mem(), &context->memtables_to_free_);
   if (new_imm) {
     // Need to assign memtable id here before SetMemtable() below assigns id to

@@ -24,6 +24,8 @@ namespace ROCKSDB_NAMESPACE {
 
 class Arena;
 class Version;
+class VLogManager;
+class HotColdPredictor;
 
 // A wrapper iterator which wraps DB Iterator and the arena, with which the DB
 // iterator is supposed to be allocated. This class is used as an entry point of
@@ -110,7 +112,8 @@ class ArenaWrappedDBIter : public Iterator {
             const SequenceNumber& sequence, uint64_t version_number,
             ReadCallback* read_callback, ColumnFamilyHandleImpl* cfh,
             bool expose_blob_index, bool allow_refresh,
-            ReadOnlyMemTable* active_mem);
+            ReadOnlyMemTable* active_mem, VLogManager* vlog_manager = nullptr,
+            HotColdPredictor* predictor = nullptr);
 
   // Store some parameters so we can refresh the iterator at a later point
   // with these same params
@@ -132,6 +135,8 @@ class ArenaWrappedDBIter : public Iterator {
   ReadOptions read_options_;
   ReadCallback* read_callback_;
   bool expose_blob_index_ = false;
+  VLogManager* vlog_manager_ = nullptr;
+  HotColdPredictor* predictor_ = nullptr;
   bool allow_refresh_ = true;
   bool allow_mark_memtable_for_flush_ = true;
   // If this is nullptr, it means the mutable memtable does not contain range
@@ -144,5 +149,6 @@ ArenaWrappedDBIter* NewArenaWrappedDbIterator(
     Env* env, const ReadOptions& read_options, ColumnFamilyHandleImpl* cfh,
     SuperVersion* sv, const SequenceNumber& sequence,
     ReadCallback* read_callback, DBImpl* db_impl, bool expose_blob_index,
-    bool allow_refresh, bool allow_mark_memtable_for_flush);
+    bool allow_refresh, bool allow_mark_memtable_for_flush,
+    VLogManager* vlog_manager = nullptr, HotColdPredictor* predictor = nullptr);
 }  // namespace ROCKSDB_NAMESPACE

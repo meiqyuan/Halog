@@ -13,6 +13,7 @@
 #include <deque>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <list>
 #include <map>
 #include <set>
@@ -79,6 +80,9 @@ class MemTable;
 class PersistentStatsHistoryIterator;
 class TableCache;
 class TaskLimiterToken;
+class HotColdPredictor;
+class VLogManager;
+class HaLogCostModel;
 class Version;
 class VersionEdit;
 class VersionSet;
@@ -196,7 +200,8 @@ class DBImpl : public DB {
  public:
   DBImpl(const DBOptions& options, const std::string& dbname,
          const bool seq_per_batch = false, const bool batch_per_txn = true,
-         bool read_only = false);
+         bool read_only = false,
+         CompressionType vlog_compression = kNoCompression);
   // No copying allowed
   DBImpl(const DBImpl&) = delete;
   void operator=(const DBImpl&) = delete;
@@ -1384,6 +1389,16 @@ class DBImpl : public DB {
   FileSystemPtr fs_;
   MutableDBOptions mutable_db_options_;
   Statistics* stats_;
+
+  // --- HaLog (Hot-Aware Hybrid Log) ---
+  // 阶段 2：写时分流需要 vLog 管理器与热度预测器。
+  // 阶段 5：VLogManager::Open 失败时存于此，DB::Open 将据此阻止启动。
+  Status vlog_open_status_;
+  std::unique_ptr<VLogManager> vlog_manager_;
+  std::unique_ptr<HotColdPredictor> predictor_;
+  std::unique_ptr<HaLogCostModel> cost_model_;
+
+
   std::unordered_map<std::string, RecoveredTransaction*>
       recovered_transactions_;
   std::unique_ptr<Tracer> tracer_;

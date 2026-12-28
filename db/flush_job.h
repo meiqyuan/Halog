@@ -53,6 +53,9 @@ class Version;
 class VersionEdit;
 class VersionSet;
 class Arena;
+class VLogManager;
+class HotColdPredictor;
+class HaLogCostModel;
 
 class FlushJob {
  public:
@@ -73,7 +76,10 @@ class FlushJob {
            std::shared_ptr<const SeqnoToTimeMapping> seqno_to_time_mapping,
            const std::string& db_id = "", const std::string& db_session_id = "",
            std::string full_history_ts_low = "",
-           BlobFileCompletionCallback* blob_callback = nullptr);
+           BlobFileCompletionCallback* blob_callback = nullptr,
+           VLogManager* vlog_manager = nullptr,
+           HotColdPredictor* predictor = nullptr,
+           HaLogCostModel* cost_model = nullptr);
 
   ~FlushJob();
 
@@ -90,6 +96,10 @@ class FlushJob {
              ErrorHandler* error_handler = nullptr);
   void Cancel();
   const autovector<ReadOnlyMemTable*>& GetMemTables() const { return mems_; }
+
+  // HaLog: 若本轮 Flush 中曾有 Hot vLog 指针内联失败（Read 失败导致 pointer 写入 SST），
+  // 则不应删除对应 Hot Log 文件，否则后续 Get 会报 No such file。
+  bool HadHotInlineFailure() const { return had_hot_inline_failure_; }
 
   std::list<std::unique_ptr<FlushJobInfo>>* GetCommittedFlushJobsInfo() {
     return &committed_flush_jobs_info_;
@@ -232,6 +242,15 @@ class FlushJob {
   // `earliest_snapshot_` will be output to the proximal level had it gone
   // through a compaction to the last level.
   SequenceNumber preclude_last_level_min_seqno_ = kMaxSequenceNumber;
+
+  // HaLog Phase 6: 用于 Flush 时对 Hot Pointer 进行 Inline，以及 Flush 后触发 Hot vLog GC。
+  VLogManager* vlog_manager_;
+  // HaLog: 用于 Flush 时的二次冷热重判。
+  HotColdPredictor* predictor_ = nullptr;
+  // HaLog 代价模型：传入时统一使用 tau_up 作为冷转热晋升门槛。
+  HaLogCostModel* cost_model_ = nullptr;
+  // HaLog: 本轮 Flush 中是否有 Hot 指针因 Read 失败而未内联（pointer 写入 SST），若有则不可删除对应 Hot Log。
+  bool had_hot_inline_failure_ = false;
 };
 
 }  // namespace ROCKSDB_NAMESPACE

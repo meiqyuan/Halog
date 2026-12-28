@@ -5,6 +5,7 @@
 
 #include "db/compaction/compaction_iterator.h"
 
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 
@@ -12,6 +13,9 @@
 #include "db/blob/blob_file_builder.h"
 #include "db/blob/blob_index.h"
 #include "db/blob/prefetch_buffer_collection.h"
+#include "db/ha_log_cost_model.h"
+#include "db/ha_log_manager.h"
+#include "db/ha_log_predictor.h"
 #include "db/snapshot_checker.h"
 #include "db/wide/wide_column_serialization.h"
 #include "db/wide/wide_columns_helper.h"
@@ -38,7 +42,10 @@ CompactionIterator::CompactionIterator(
     const std::atomic<bool>* shutting_down,
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
-    std::optional<SequenceNumber> preserve_seqno_min)
+    std::optional<SequenceNumber> preserve_seqno_min,
+    VLogManager* vlog_manager, HotColdPredictor* predictor,
+    HaLogCostModel* cost_model, double remaining_wa, double cache_miss_rate,
+    std::atomic<bool>* halog_demoted)
     : CompactionIterator(
           input, cmp, merge_helper, last_sequence, snapshots, earliest_snapshot,
           earliest_write_conflict_snapshot, job_snapshot, snapshot_checker, env,
@@ -47,7 +54,8 @@ CompactionIterator::CompactionIterator(
           manual_compaction_canceled,
           compaction ? std::make_unique<RealCompaction>(compaction) : nullptr,
           must_count_input_entries, compaction_filter, shutting_down, info_log,
-          full_history_ts_low, preserve_seqno_min) {}
+          full_history_ts_low, preserve_seqno_min, vlog_manager, predictor,
+          cost_model, remaining_wa, cache_miss_rate, halog_demoted) {}
 
 CompactionIterator::CompactionIterator(
     InternalIterator* input, const Comparator* cmp, MergeHelper* merge_helper,
@@ -65,7 +73,10 @@ CompactionIterator::CompactionIterator(
     const std::atomic<bool>* shutting_down,
     const std::shared_ptr<Logger> info_log,
     const std::string* full_history_ts_low,
-    std::optional<SequenceNumber> preserve_seqno_min)
+    std::optional<SequenceNumber> preserve_seqno_min, VLogManager* vlog_manager,
+    HotColdPredictor* predictor, HaLogCostModel* cost_model,
+    double remaining_wa, double cache_miss_rate,
+    std::atomic<bool>* halog_demoted)
     : input_(input, cmp, must_count_input_entries),
       cmp_(cmp),
       merge_helper_(merge_helper),
@@ -104,11 +115,22 @@ CompactionIterator::CompactionIterator(
       current_key_committed_(false),
       cmp_with_history_ts_low_(0),
       level_(compaction_ == nullptr ? 0 : compaction_->level()),
-      preserve_seqno_after_(preserve_seqno_min.value_or(earliest_snapshot)) {
+      preserve_seqno_after_(preserve_seqno_min.value_or(earliest_snapshot)),
+      vlog_manager_(vlog_manager),
+      predictor_(predictor),
+      cost_model_(cost_model),
+      remaining_wa_(remaining_wa),
+      cache_miss_rate_(cache_miss_rate),
+      halog_demoted_(halog_demoted) {
   assert(snapshots_ != nullptr);
   assert(preserve_seqno_after_ <= earliest_snapshot_);
 
   if (compaction_ != nullptr) {
+    HALOG_LOG(
+        "[HaLog][CompactionInit] vlog_manager=%p predictor=%p\n",
+        static_cast<void*>(vlog_manager_),
+        static_cast<void*>(predictor_));
+
     level_ptrs_ = std::vector<size_t>(compaction_->number_levels(), 0);
   }
 #ifndef NDEBUG
@@ -1269,6 +1291,113 @@ void CompactionIterator::GarbageCollectBlobIfNeeded() {
 void CompactionIterator::PrepareOutput() {
   if (Valid()) {
     if (LIKELY(!is_range_del_)) {
+      // --- HaLog: 代价模型驱动的动态冷热双向流转 ---
+      if (vlog_manager_ != nullptr && predictor_ != nullptr &&
+          ikey_.type == kTypeValue && !value_.empty()) {
+        if (HaLogPointer::IsPointer(value_)) {
+          // 分支 A：当前为指针，按阈值决定是否冷转热晋升
+          HaLogPointer ptr;
+          Status decode_s = HaLogPointer::Decode(value_, &ptr);
+          if (!decode_s.ok()) {
+            status_ = decode_s;
+            validity_info_.Invalidate();
+            return;
+          }
+
+          const uint16_t heat = predictor_->EstimateHeat(user_key());
+          bool promote = ptr.is_hot();  // 漏网的 Hot 指针必须晋升
+          if (!promote) {
+            if (cost_model_ != nullptr) {
+              uint16_t tau_down = 0;
+              uint16_t tau_up = 0;
+              cost_model_->ComputeThresholds(ptr.size, remaining_wa_,
+                                             cache_miss_rate_, &tau_down,
+                                             &tau_up);
+              promote = heat > tau_up;
+            } else {
+              promote = predictor_->IsHot(user_key());
+            }
+          }
+
+          if (std::getenv("ROCKSDB_HALOG_DEBUG") != nullptr) {
+            std::fprintf(
+                stderr,
+                "[HaLog][Compaction] user_key=%s file_id=%u heat=%u promote=%d "
+                "wh=%d\n",
+                user_key().ToString(true).c_str(),
+                static_cast<unsigned>(ptr.file_id),
+                static_cast<unsigned>(heat), static_cast<int>(promote),
+                ptr.is_hot() ? 1 : 0);
+          }
+
+          if (promote) {
+            std::string real_val;
+            Status read_s = vlog_manager_->Read(ptr, &real_val);
+            if (!read_s.ok()) {
+              status_ = read_s;
+              validity_info_.Invalidate();
+              return;
+            }
+            halog_inline_value_.assign(real_val.data(), real_val.size());
+            value_ = Slice(halog_inline_value_);
+            if (ptr.is_hot()) {
+              vlog_manager_->OnInlined(ptr.size);
+              vlog_manager_->OnHotValueInlined(ptr.file_id, ptr.size);
+            }
+          }
+          // 否则保持 Cold 指针不变（Zero-Copy Compaction）
+        } else if (cost_model_ != nullptr) {
+          // 分支 B：普通内联 Value，按阈值决定是否热转冷剥离
+          constexpr size_t kHaLogMinDemotionValueSize = 64;
+          const size_t value_size = value_.size();
+          if (value_size > kHaLogPointerEncodedSize &&
+              value_size >= kHaLogMinDemotionValueSize) {
+            uint16_t tau_down = 0;
+            uint16_t tau_up = 0;
+            cost_model_->ComputeThresholds(value_size, remaining_wa_,
+                                           cache_miss_rate_, &tau_down,
+                                           &tau_up);
+            const uint16_t heat = predictor_->EstimateHeat(user_key());
+            if (std::getenv("ROCKSDB_HALOG_DEBUG") != nullptr) {
+              std::fprintf(
+                  stderr,
+                  "[HaLog][Compaction] inline user_key=%s V=%zu heat=%u "
+                  "tau_down=%u tau_up=%u wa=%.2f m=%.3f\n",
+                  user_key().ToString(true).c_str(), value_size,
+                  static_cast<unsigned>(heat),
+                  static_cast<unsigned>(tau_down),
+                  static_cast<unsigned>(tau_up), remaining_wa_,
+                  cache_miss_rate_);
+            }
+            if (heat < tau_down) {
+              HaLogPointer cold_ptr;
+              Status append_s = vlog_manager_->Append(
+                  value_, /*is_hot=*/false, &cold_ptr);
+              if (!append_s.ok()) {
+                status_ = append_s;
+                validity_info_.Invalidate();
+                return;
+              }
+              halog_cold_ptr_buf_ = cold_ptr.Encode();
+              value_ = Slice(halog_cold_ptr_buf_);
+              if (halog_demoted_ != nullptr) {
+                halog_demoted_->store(true, std::memory_order_relaxed);
+              }
+              if (std::getenv("ROCKSDB_HALOG_DEBUG") != nullptr) {
+                std::fprintf(
+                    stderr,
+                    "[HaLog][Compaction] demote user_key=%s V=%zu heat=%u "
+                    "tau_down=%u tau_up=%u\n",
+                    user_key().ToString(true).c_str(), value_size,
+                    static_cast<unsigned>(heat),
+                    static_cast<unsigned>(tau_down),
+                    static_cast<unsigned>(tau_up));
+              }
+            }
+          }
+        }
+      }
+
       if (ikey_.type == kTypeValue) {
         ExtractLargeValueIfNeeded();
       } else if (ikey_.type == kTypeBlobIndex) {

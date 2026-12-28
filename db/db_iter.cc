@@ -13,6 +13,8 @@
 #include <string>
 
 #include "db/dbformat.h"
+#include "db/ha_log_manager.h"
+#include "db/ha_log_predictor.h"
 #include "db/merge_context.h"
 #include "db/merge_helper.h"
 #include "db/pinned_iterators_manager.h"
@@ -43,7 +45,8 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
                const Comparator* cmp, InternalIterator* iter,
                const Version* version, SequenceNumber s, bool arena_mode,
                ReadCallback* read_callback, ColumnFamilyHandleImpl* cfh,
-               bool expose_blob_index, ReadOnlyMemTable* active_mem)
+               bool expose_blob_index, ReadOnlyMemTable* active_mem,
+               VLogManager* vlog_manager, HotColdPredictor* predictor)
     : prefix_extractor_(mutable_cf_options.prefix_extractor.get()),
       env_(_env),
       clock_(ioptions.clock),
@@ -85,7 +88,9 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
       expose_blob_index_(expose_blob_index),
       allow_unprepared_value_(read_options.allow_unprepared_value),
       is_blob_(false),
-      arena_mode_(arena_mode) {
+      arena_mode_(arena_mode),
+      vlog_manager_(vlog_manager),
+      predictor_(predictor) {
   RecordTick(statistics_, NO_ITERATOR_CREATED);
   if (pin_thru_lifetime_) {
     pinned_iters_mgr_.StartPinning();
@@ -118,6 +123,29 @@ DBIter::DBIter(Env* _env, const ReadOptions& read_options,
     // memtable_op_scan_flush_trigger_ and avg_op_scan_flush_trigger_ are
     // initialized to 0(disabled) as default.
   }
+}
+
+bool DBIter::ResolveHaLogValue(const Slice& raw_value,
+                               Slice* resolved_value) {
+  *resolved_value = raw_value;
+  if (vlog_manager_ == nullptr || !HaLogPointer::IsPointer(raw_value)) {
+    return true;
+  }
+  HaLogPointer ptr;
+  Status s = HaLogPointer::Decode(raw_value, &ptr);
+  if (!s.ok()) {
+    valid_ = false;
+    status_ = s;
+    return false;
+  }
+  s = vlog_manager_->Read(ptr, &halog_value_);
+  if (!s.ok()) {
+    valid_ = false;
+    status_ = s;
+    return false;
+  }
+  *resolved_value = Slice(halog_value_);
+  return true;
 }
 
 Status DBIter::GetProperty(std::string prop_name, std::string* prop) {
@@ -507,9 +535,15 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
               if (ikey_.type == kTypeValuePreferredSeqno) {
                 value = ParsePackedValueForValue(value);
               }
-              SetValueAndColumnsFromPlain(value);
+              Slice resolved_value;
+              if (!ResolveHaLogValue(value, &resolved_value)) {
+                return false;
+              }
+              SetValueAndColumnsFromPlain(resolved_value);
             }
-
+            if (predictor_ != nullptr) {
+              predictor_->RecordAccess(ikey_.user_key);
+            }
             valid_ = true;
             return true;
           case kTypeMerge:
@@ -522,7 +556,13 @@ bool DBIter::FindNextUserEntryInternal(bool skipping_saved_key,
             // By now, we are sure the current ikey is going to yield a value
             current_entry_is_merged_ = true;
             valid_ = true;
-            return MergeValuesNewToOld();  // Go to a different state machine
+            {
+              const bool merged = MergeValuesNewToOld();
+              if (merged && predictor_ != nullptr) {
+                predictor_->RecordAccess(saved_key_.GetUserKey());
+              }
+              return merged;
+            }
           default:
             valid_ = false;
             status_ = Status::Corruption(
@@ -675,9 +715,13 @@ bool DBIter::MergeValuesNewToOld() {
       if (kTypeValuePreferredSeqno == ikey.type) {
         value = ParsePackedValueForValue(value);
       }
+      Slice resolved_value;
+      if (!ResolveHaLogValue(value, &resolved_value)) {
+        return false;
+      }
       // hit a put or put equivalent, merge the put value with operands and
       // store the final result in saved_value_. We are done!
-      if (!MergeWithPlainBaseValue(value, ikey.user_key)) {
+      if (!MergeWithPlainBaseValue(resolved_value, ikey.user_key)) {
         return false;
       }
       // iter_ is positioned after put
@@ -1101,10 +1145,16 @@ bool DBIter::FindValueForCurrentKey() {
         if (!MergeWithNoBaseValue(saved_key_.GetUserKey())) {
           return false;
         }
+        if (predictor_ != nullptr) {
+          predictor_->RecordAccess(saved_key_.GetUserKey());
+        }
         return true;
       } else if (last_not_merge_type == kTypeBlobIndex) {
         if (!MergeWithBlobBaseValue(pinned_value_, saved_key_.GetUserKey())) {
           return false;
+        }
+        if (predictor_ != nullptr) {
+          predictor_->RecordAccess(saved_key_.GetUserKey());
         }
 
         return true;
@@ -1113,29 +1163,54 @@ bool DBIter::FindValueForCurrentKey() {
                                           saved_key_.GetUserKey())) {
           return false;
         }
+        if (predictor_ != nullptr) {
+          predictor_->RecordAccess(saved_key_.GetUserKey());
+        }
 
         return true;
       } else {
         assert(last_not_merge_type == kTypeValue ||
                last_not_merge_type == kTypeValuePreferredSeqno);
-        if (!MergeWithPlainBaseValue(pinned_value_, saved_key_.GetUserKey())) {
+        Slice resolved_value;
+        if (!ResolveHaLogValue(pinned_value_, &resolved_value)) {
           return false;
+        }
+        if (!MergeWithPlainBaseValue(resolved_value,
+                                     saved_key_.GetUserKey())) {
+          return false;
+        }
+        if (predictor_ != nullptr) {
+          predictor_->RecordAccess(saved_key_.GetUserKey());
         }
         return true;
       }
     case kTypeValue:
-    case kTypeValuePreferredSeqno:
-      SetValueAndColumnsFromPlain(pinned_value_);
+    case kTypeValuePreferredSeqno: {
+      Slice resolved_value;
+      if (!ResolveHaLogValue(pinned_value_, &resolved_value)) {
+        return false;
+      }
+      SetValueAndColumnsFromPlain(resolved_value);
 
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(saved_key_.GetUserKey());
+      }
       break;
+    }
     case kTypeBlobIndex:
       if (!SetValueAndColumnsFromBlob(saved_key_.GetUserKey(), pinned_value_)) {
         return false;
+      }
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(saved_key_.GetUserKey());
       }
       break;
     case kTypeWideColumnEntity:
       if (!SetValueAndColumnsFromEntity(pinned_value_)) {
         return false;
+      }
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(saved_key_.GetUserKey());
       }
       break;
     default:
@@ -1238,13 +1313,26 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
       if (!SetValueAndColumnsFromBlob(ikey.user_key, pinned_value_)) {
         return false;
       }
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(ikey.user_key);
+      }
     } else if (ikey.type == kTypeWideColumnEntity) {
       if (!SetValueAndColumnsFromEntity(pinned_value_)) {
         return false;
       }
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(ikey.user_key);
+      }
     } else {
       assert(ikey.type == kTypeValue || ikey.type == kTypeValuePreferredSeqno);
-      SetValueAndColumnsFromPlain(pinned_value_);
+      Slice resolved_value;
+      if (!ResolveHaLogValue(pinned_value_, &resolved_value)) {
+        return false;
+      }
+      SetValueAndColumnsFromPlain(resolved_value);
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(ikey.user_key);
+      }
     }
 
     if (timestamp_lb_ != nullptr) {
@@ -1296,8 +1384,15 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
       if (ikey.type == kTypeValuePreferredSeqno) {
         value = ParsePackedValueForValue(value);
       }
-      if (!MergeWithPlainBaseValue(value, saved_key_.GetUserKey())) {
+      Slice resolved_value;
+      if (!ResolveHaLogValue(value, &resolved_value)) {
         return false;
+      }
+      if (!MergeWithPlainBaseValue(resolved_value, saved_key_.GetUserKey())) {
+        return false;
+      }
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(saved_key_.GetUserKey());
       }
       return true;
     } else if (ikey.type == kTypeMerge) {
@@ -1308,12 +1403,18 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
       if (!MergeWithBlobBaseValue(iter_.value(), saved_key_.GetUserKey())) {
         return false;
       }
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(saved_key_.GetUserKey());
+      }
 
       return true;
     } else if (ikey.type == kTypeWideColumnEntity) {
       if (!MergeWithWideColumnBaseValue(iter_.value(),
                                         saved_key_.GetUserKey())) {
         return false;
+      }
+      if (predictor_ != nullptr) {
+        predictor_->RecordAccess(saved_key_.GetUserKey());
       }
 
       return true;
@@ -1328,6 +1429,9 @@ bool DBIter::FindValueForCurrentKeyUsingSeek() {
 
   if (!MergeWithNoBaseValue(saved_key_.GetUserKey())) {
     return false;
+  }
+  if (predictor_ != nullptr) {
+    predictor_->RecordAccess(saved_key_.GetUserKey());
   }
 
   // Make sure we leave iter_ in a good state. If it's valid and we don't care

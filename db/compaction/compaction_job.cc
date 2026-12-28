@@ -27,6 +27,8 @@
 #include "db/dbformat.h"
 #include "db/error_handler.h"
 #include "db/event_helpers.h"
+#include "db/ha_log_cost_model.h"
+#include "db/ha_log_manager.h"
 #include "db/history_trimming_iterator.h"
 #include "db/log_writer.h"
 #include "db/merge_helper.h"
@@ -148,7 +150,9 @@ CompactionJob::CompactionJob(
     const std::atomic<int>& compaction_aborted, const std::string& db_id,
     const std::string& db_session_id, std::string full_history_ts_low,
     std::string trim_ts, BlobFileCompletionCallback* blob_callback,
-    int* bg_compaction_scheduled, int* bg_bottom_compaction_scheduled)
+    int* bg_compaction_scheduled, int* bg_bottom_compaction_scheduled,
+    VLogManager* vlog_manager, HotColdPredictor* predictor,
+    HaLogCostModel* cost_model)
     : compact_(new CompactionState(compaction)),
       internal_stats_(compaction->compaction_reason(), 1),
       db_options_(db_options),
@@ -193,7 +197,10 @@ CompactionJob::CompactionJob(
       blob_callback_(blob_callback),
       extra_num_subcompaction_threads_reserved_(0),
       bg_compaction_scheduled_(bg_compaction_scheduled),
-      bg_bottom_compaction_scheduled_(bg_bottom_compaction_scheduled) {
+      bg_bottom_compaction_scheduled_(bg_bottom_compaction_scheduled),
+      vlog_manager_(vlog_manager),
+      predictor_(predictor),
+      cost_model_(cost_model) {
   assert(job_stats_ != nullptr);
   assert(log_buffer_ != nullptr);
   assert(job_context);
@@ -1075,6 +1082,13 @@ Status CompactionJob::Run() {
 
   Status status = CollectSubcompactionErrors();
 
+  // HaLog 持久性保护：若本次 Compaction 发生过热转冷写入 Cold Log，
+  // 在提交 MANIFEST 前确保 Cold Log 活跃块与 writer 数据已落盘。
+  if (status.ok() && halog_demoted_.load(std::memory_order_relaxed) &&
+      vlog_manager_ != nullptr) {
+    status = vlog_manager_->FlushColdLog();
+  }
+
   // If compaction was aborted or manually paused, clean up any output files
   // from completed subcompactions to prevent orphaned files on disk.
   // Skip cleanup for resumable compaction (when progress writer is set)
@@ -1530,6 +1544,31 @@ std::unique_ptr<CompactionIterator> CompactionJob::CreateCompactionIterator(
       full_history_ts_low_.empty() ? nullptr : &full_history_ts_low_;
   assert(job_context_);
 
+  // 计算剩余期望写放大 W_c 与实时 Block Cache 未命中率 m（EWMA 平滑）。
+  double remaining_wa = 1.0;
+  double cache_miss_rate = HaLogCostModel::kFallbackCacheMissRate;
+  if (cost_model_ != nullptr) {
+    remaining_wa = HaLogCostModel::EstimateRemainingWriteAmplification(
+        sub_compact->compaction->output_level(),
+        sub_compact->compaction->number_levels());
+    if (stats_ != nullptr) {
+      const uint64_t cache_hits =
+          stats_->getTickerCount(BLOCK_CACHE_HIT);
+      const uint64_t cache_misses =
+          stats_->getTickerCount(BLOCK_CACHE_MISS);
+      if (cache_hits + cache_misses > 0) {
+        const double current_miss_rate =
+            static_cast<double>(cache_misses) /
+            static_cast<double>(cache_hits + cache_misses);
+        cache_miss_rate = cost_model_->UpdateCacheMissRate(current_miss_rate);
+      } else {
+        cache_miss_rate = cost_model_->GetCacheMissRate();
+      }
+    } else {
+      cache_miss_rate = cost_model_->GetCacheMissRate();
+    }
+  }
+
   return std::make_unique<CompactionIterator>(
       input, cfd->user_comparator(), &merge, versions_->LastSequence(),
       &(job_context_->snapshot_seqs), earliest_snapshot_,
@@ -1541,7 +1580,9 @@ std::unique_ptr<CompactionIterator> CompactionJob::CreateCompactionIterator(
       sub_compact->compaction
           ->DoesInputReferenceBlobFiles() /* must_count_input_entries */,
       sub_compact->compaction, compaction_filter, shutting_down_,
-      db_options_.info_log, full_history_ts_low, preserve_seqno_after_);
+      db_options_.info_log, full_history_ts_low, preserve_seqno_after_,
+      vlog_manager_, predictor_, cost_model_, remaining_wa, cache_miss_rate,
+      &halog_demoted_);
 }
 
 std::pair<CompactionFileOpenFunc, CompactionFileCloseFunc>

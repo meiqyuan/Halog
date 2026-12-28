@@ -12,6 +12,7 @@
 
 #include "db/db_impl/db_impl.h"
 #include "db/event_helpers.h"
+#include "db/ha_log_manager.h"
 #include "db/memtable_list.h"
 #include "file/file_util.h"
 #include "file/filename.h"
@@ -718,6 +719,19 @@ void DBImpl::PurgeObsoleteFiles(JobContext& state, bool schedule_only) {
                           s.ToString().c_str());
         }
       }
+    }
+  }
+  // HaLog: 延迟删除 Hot vLog 文件，与 PurgeObsoleteFiles 同一时机执行
+  if (vlog_manager_ != nullptr) {
+    // 注意：不要用 IGNORE_STATUS_IF_ERROR 包裹带副作用的调用。
+    // 在 NDEBUG 下该宏会展开为空，导致 Purge 根本不会执行。
+    const uint64_t min_log_number_to_keep = MinLogNumberToKeep();
+    Status purge_s =
+        vlog_manager_->PurgeObsoleteHotLogs(min_log_number_to_keep);
+    if (!purge_s.ok()) {
+      ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                     "HaLog: failed to purge obsolete hot vlogs: %s",
+                     purge_s.ToString().c_str());
     }
   }
   wal_manager_.PurgeObsoleteWALFiles();
