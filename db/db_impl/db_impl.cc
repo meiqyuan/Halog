@@ -282,8 +282,8 @@ DBImpl::DBImpl(const DBOptions& options, const std::string& dbname,
   }
 
   // HaLog 阶段 5：VLogManager 必须正确打开，否则阻止 DB 启动（见 DBImpl::Open）。
-  vlog_manager_ =
-      std::make_unique<VLogManager>(env_, dbname_, vlog_compression);
+  vlog_manager_ = std::make_unique<VLogManager>(
+      env_, dbname_, vlog_compression, immutable_db_options_.use_direct_reads);
   vlog_open_status_ = vlog_manager_->Open();
   if (!vlog_open_status_.ok()) {
     ROCKS_LOG_WARN(immutable_db_options_.info_log.get(),

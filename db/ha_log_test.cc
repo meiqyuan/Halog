@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <set>
 #include <string>
 #include <utility>
@@ -762,6 +763,179 @@ TEST_F(HaLogTest, ColdOnlyDataStayInColdVLog) {
   ASSERT_EQ(hot_size, 0u);
 }
 
+TEST_F(HaLogTest, PredictorCMMSuppressesCollisionNoise) {
+  HotColdPredictor predictor;
+  // 默认衰减周期缩短为 2 * width = 262144
+  EXPECT_EQ(predictor.decay_interval(), 2u * (1u << 17));
+
+  const int kNumKeys = 200000;
+  const int kHotKeys = 8;
+  const int kHotAccesses = 30;
+  const uint64_t kTotalAccesses = 500000;
+  const uint64_t kBackgroundKeys =
+      static_cast<uint64_t>(kNumKeys - kHotKeys);
+  const uint64_t kBackgroundAccesses =
+      kTotalAccesses - static_cast<uint64_t>(kHotKeys) * kHotAccesses;
+
+  std::vector<std::string> keys;
+  keys.reserve(kNumKeys);
+  for (int i = 0; i < kNumKeys; ++i) {
+    char buf[32];
+    snprintf(buf, sizeof(buf), "cmm_key_%06d", i);
+    keys.emplace_back(buf);
+  }
+
+  uint64_t background_done = 0;
+  auto record_background = [&]() {
+    predictor.RecordAccess(keys[kHotKeys + (background_done % kBackgroundKeys)]);
+    ++background_done;
+  };
+
+  // 先进行 262144 次均匀背景访问触发一次 Decay
+  const uint64_t first_phase = predictor.decay_interval();
+  const uint64_t phase_end =
+      std::min<uint64_t>(first_phase, kBackgroundAccesses);
+  while (background_done < phase_end) {
+    record_background();
+  }
+
+  // Decay 之后为 8 个热 Key 各记录 30 次读访问（总访问数仍为 50 万）
+  for (int h = 0; h < kHotKeys; ++h) {
+    for (int r = 0; r < kHotAccesses; ++r) {
+      predictor.RecordAccess(keys[h]);
+    }
+  }
+  while (background_done < kBackgroundAccesses) {
+    record_background();
+  }
+
+  // 冷 Key：含已访问的低频 Key 与从未访问的 Key，CMM 均应扣除碰撞底噪 <= 1
+  const int cold_indices[] = {kHotKeys, kNumKeys / 2,
+                              kNumKeys - 1};
+  uint16_t max_cold = 0;
+  for (int idx : cold_indices) {
+    const uint16_t est = predictor.Estimate(keys[idx]);
+    max_cold = std::max(max_cold, est);
+    EXPECT_LE(est, 1u) << "cold key " << keys[idx];
+  }
+  EXPECT_LE(predictor.Estimate(Slice("cmm_never_accessed_key")), 1u);
+
+  // 热 Key：真实 30 次，CMM 估计应接近 30 且显著高于冷 Key
+  for (int h = 0; h < kHotKeys; ++h) {
+    const uint16_t est = predictor.Estimate(keys[h]);
+    EXPECT_GE(est, 20u) << "hot key " << keys[h];
+    EXPECT_LE(est, 35u) << "hot key " << keys[h];
+    EXPECT_GT(est, max_cold + 10) << "hot key " << keys[h];
+  }
+}
+
+TEST_F(HaLogTest, ColdLogDirectIOPreciseReadAcrossPagesAndEOF) {
+  const std::string dir = NewCleanDir("cold_direct_io");
+  const size_t sizes[] = {100, 4096, 4112, 12000};
+
+  auto make_value = [](size_t size, uint8_t seed) {
+    std::string value(size, '\0');
+    for (size_t i = 0; i < size; ++i) {
+      value[i] = static_cast<char>((seed * 31u + i * 17u + (i >> 8)) & 0xFFu);
+    }
+    return value;
+  };
+
+  struct Record {
+    HaLogPointer ptr;
+    std::string value;
+  };
+
+  std::vector<Record> cold_records;
+  std::vector<Record> hot_records;
+  {
+    VLogManager manager(env_, dir, kNoCompression,
+                        /*use_direct_reads=*/true);
+    EXPECT_TRUE(manager.use_direct_reads());
+    ASSERT_OK(manager.Open());
+
+    // 非页对齐前缀，迫使后续 100/4096/4112/12000B 记录跨页
+    const std::string prefix(37, 'P');
+    HaLogPointer prefix_ptr;
+    ASSERT_OK(manager.Append(Slice(prefix), false /* is_hot */, &prefix_ptr));
+    std::string got;
+    ASSERT_OK(manager.Read(prefix_ptr, &got));
+    ASSERT_EQ(got, prefix);
+
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+      Record rec;
+      rec.value = make_value(sizes[i], static_cast<uint8_t>(i + 1));
+      ASSERT_OK(manager.Append(Slice(rec.value), false /* is_hot */,
+                               &rec.ptr));
+      cold_records.push_back(rec);
+    }
+    // 将最后一个 12000B 块落盘，使活跃段文件末尾正好是该记录末尾
+    ASSERT_OK(manager.FlushColdLog());
+    for (const auto& rec : cold_records) {
+      std::string out;
+      ASSERT_OK(manager.Read(rec.ptr, &out));
+      ASSERT_EQ(out, rec.value);
+    }
+  }
+
+  // 重新打开：旧 Cold 段（file_id=1）已封口，懒加载时以 O_DIRECT 打开；
+  // Footer/Index/记录点读均跨页且 Footer 位于文件末尾（触发 EOF 短读处理）。
+  {
+    VLogManager manager(env_, dir, kNoCompression,
+                        /*use_direct_reads=*/true);
+    ASSERT_OK(manager.Open());
+    for (const auto& rec : cold_records) {
+      std::string out;
+      ASSERT_OK(manager.Read(rec.ptr, &out));
+      ASSERT_EQ(out, rec.value);
+    }
+
+    // 活跃 Cold 段（file_id=2）：100/4096/4112B 在已落盘块中（buffered+fadvise），
+    // 12000B 先在活跃内存块、落盘后从活跃文件精确读取。
+    std::vector<Record> active_records;
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+      Record rec;
+      rec.value = make_value(sizes[i], static_cast<uint8_t>(i + 11));
+      ASSERT_OK(manager.Append(Slice(rec.value), false /* is_hot */,
+                               &rec.ptr));
+      active_records.push_back(rec);
+    }
+    for (const auto& rec : active_records) {
+      std::string out;
+      ASSERT_OK(manager.Read(rec.ptr, &out));
+      ASSERT_EQ(out, rec.value);
+    }
+    ASSERT_OK(manager.FlushColdLog());
+    for (const auto& rec : active_records) {
+      std::string out;
+      ASSERT_OK(manager.Read(rec.ptr, &out));
+      ASSERT_EQ(out, rec.value);
+    }
+
+    // 封口 Hot 段（RotateHotLog 后以 O_DIRECT 重新打开），最后一条 12000B
+    // 记录正好结束于文件 EOF，验证 aligned read 的 EOF 短读判定。
+    for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); ++i) {
+      Record rec;
+      rec.value = make_value(sizes[i], static_cast<uint8_t>(i + 21));
+      ASSERT_OK(manager.Append(Slice(rec.value), true /* is_hot */, &rec.ptr));
+      hot_records.push_back(rec);
+    }
+    for (const auto& rec : hot_records) {
+      std::string out;
+      ASSERT_OK(manager.Read(rec.ptr, &out));
+      ASSERT_EQ(out, rec.value);
+    }
+    const uint64_t sealed_hot_file = manager.GetCurrentHotFileNumber();
+    manager.RotateHotLog(1);
+    ASSERT_NE(manager.GetCurrentHotFileNumber(), sealed_hot_file);
+    for (const auto& rec : hot_records) {
+      std::string out;
+      ASSERT_OK(manager.Read(rec.ptr, &out));
+      ASSERT_EQ(out, rec.value);
+    }
+  }
+}
+
 TEST_F(HaLogTest, CostModelThresholdsMonotonicAndHysteresis) {
   HaLogCostModel model;
   EXPECT_DOUBLE_EQ(model.sequential_write_mbps(), 2000.0);
@@ -866,9 +1040,10 @@ TEST_F(HaLogTest, CompactionHotToColdDemotion) {
   ASSERT_OK(db->Flush(fo));
   ASSERT_OK(db->CompactRange(cro, nullptr, nullptr));
 
-  // 写入冷指针，读热 8 次后重写为 Hot 指针并 Flush 内联到 L0 SST
+  // 写入冷指针，读热超过当前动态阈值（small seed Flush 刷新后 tau_up≈9）
+  // 后重写为 Hot 指针并 Flush 内联到 L0 SST
   ASSERT_OK(db->Put(WriteOptions(), key, value));
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 12; ++i) {
     std::string got;
     ASSERT_OK(db->Get(ReadOptions(), key, &got));
     ASSERT_EQ(got, value);

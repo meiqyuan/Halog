@@ -8,8 +8,10 @@
 #include "db/ha_log_manager.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -68,11 +70,26 @@ bool IsSupportedColdCompression(CompressionType type) {
          type == kLZ4HCCompression;
 }
 
+constexpr uint64_t kHaLogDirectIoAlignment = 4096;
+constexpr size_t kHaLogMaxStackDirectBufferSize = 16 * 1024;
+
+void WarnDirectIoFallback(const std::string& path, const Status& s) {
+  std::fprintf(
+      stderr,
+      "[HaLog][VLogManager] WARN: O_DIRECT open failed for %s: %s; "
+      "falling back to buffered reads with POSIX_FADV_RANDOM\n",
+      path.c_str(), s.ToString().c_str());
+}
+
 }  // namespace
 
 VLogManager::VLogManager(Env* env, const std::string& dir,
-                         CompressionType cold_compression)
-    : env_(env), dir_(dir), cold_compression_(cold_compression) {}
+                         CompressionType cold_compression,
+                         bool use_direct_reads)
+    : env_(env),
+      dir_(dir),
+      cold_compression_(cold_compression),
+      use_direct_reads_(use_direct_reads) {}
 
 VLogManager::~VLogManager() {
   // 关闭当前 Cold 段并追加索引块与 Footer，保证正常关闭后可被重启读取。
@@ -136,7 +153,8 @@ Status VLogManager::Open() {
   if (!s.ok()) {
     return s;
   }
-  s = env_->NewRandomAccessFile(initial_hot_path, &hot_reader, opts);
+  // 当前活跃 Hot 文件保持 buffered 读，并设置 POSIX_FADV_RANDOM
+  s = OpenBufferedReader(initial_hot_path, &hot_reader);
   if (!s.ok()) {
     hot_writer->Close().PermitUncheckedError();
     return s;
@@ -315,16 +333,10 @@ Status VLogManager::ReadHot(const HaLogPointer& ptr, std::string* result) {
   if (!reader) {
     return Status::IOError("VLogManager: hot reader not open or file_id invalid");
   }
-  result->resize(ptr.size);
-  Slice read_slice;
-  Status s = reader->Read(ptr.offset, ptr.size, &read_slice, &(*result)[0]);
+  Status s = ReadExact(*reader, ptr.offset, ptr.size, result);
   if (!s.ok()) {
     return s;
   }
-  if (read_slice.size() != ptr.size) {
-    return Status::Corruption("VLogManager: short read from hot log");
-  }
-  result->assign(read_slice.data(), read_slice.size());
   return Status::OK();
 }
 
@@ -433,33 +445,44 @@ Status VLogManager::ReadColdBlockFromSegment(const ColdSegment& segment,
   if (!segment.reader || block.compressed_size == 0) {
     return Status::Corruption("VLogManager: invalid cold block metadata");
   }
-  std::string raw(block.compressed_size, '\0');
-  Slice read_slice;
-  Status s = segment.reader->Read(block.physical_offset, block.compressed_size,
-                                  &read_slice, &raw[0]);
+  if (internal_offset > block.uncompressed_size ||
+      static_cast<uint64_t>(size) >
+          static_cast<uint64_t>(block.uncompressed_size) - internal_offset) {
+    return Status::Corruption("VLogManager: cold record out of block bounds");
+  }
+
+  const CompressionType type = static_cast<CompressionType>(block.compression);
+  if (type == kNoCompression) {
+    // 无压缩块：物理布局与逻辑布局一致，按目标记录精确偏移/长度点读，
+    // 避免整块 16KB 读取放大。
+    if (block.compressed_size != block.uncompressed_size) {
+      return Status::Corruption(
+          "VLogManager: uncompressed cold block size mismatch");
+    }
+    const uint64_t physical_off =
+        block.physical_offset + internal_offset;
+    if (physical_off < block.physical_offset ||
+        static_cast<uint64_t>(size) >
+            static_cast<uint64_t>(block.compressed_size) - internal_offset) {
+      return Status::Corruption("VLogManager: cold record physical bounds");
+    }
+    return ReadExact(*segment.reader, physical_off, size, result);
+  }
+
+  // 压缩块：必须读取整块后解压再切片，保持原有整块解压语义。
+  std::string raw;
+  Status s = ReadExact(*segment.reader, block.physical_offset,
+                       block.compressed_size, &raw);
   if (!s.ok()) {
     return s;
   }
-  if (read_slice.size() != block.compressed_size) {
-    return Status::Corruption("VLogManager: short read from cold log block");
-  }
-  raw.assign(read_slice.data(), read_slice.size());
-
   std::string uncompressed;
-  const CompressionType type = static_cast<CompressionType>(block.compression);
-  if (type == kNoCompression) {
-    uncompressed = std::move(raw);
-  } else {
-    s = DecompressColdBlock(type, raw, &uncompressed);
-    if (!s.ok()) {
-      return s;
-    }
+  s = DecompressColdBlock(type, raw, &uncompressed);
+  if (!s.ok()) {
+    return s;
   }
   if (uncompressed.size() != block.uncompressed_size) {
     return Status::Corruption("VLogManager: cold block size mismatch");
-  }
-  if (internal_offset + size > uncompressed.size()) {
-    return Status::Corruption("VLogManager: cold record out of block bounds");
   }
   result->assign(uncompressed.data() + internal_offset, size);
   return Status::OK();
@@ -572,7 +595,7 @@ Status VLogManager::WriteColdIndexAndFooterLocked() {
   return Status::OK();
 }
 
-Status VLogManager::FinalizeCurrentColdSegmentLocked() {
+Status VLogManager::FinalizeCurrentColdSegmentLocked(bool reopen_direct) {
   if (current_cold_finalized_) {
     return Status::OK();
   }
@@ -587,12 +610,53 @@ Status VLogManager::FinalizeCurrentColdSegmentLocked() {
   if (!s.ok()) {
     return s;
   }
+  // fsync 后再关闭 writer，确保后续可能以 O_DIRECT 重新打开时数据已持久化
+  s = current_cold_writer_->Flush();
+  if (!s.ok() && !s.IsNotSupported()) {
+    return s;
+  }
+  s = current_cold_writer_->Sync();
+  if (!s.ok() && !s.IsNotSupported()) {
+    return s;
+  }
   s = current_cold_writer_->Close();
   if (!s.ok()) {
     return s;
   }
   current_cold_writer_.reset();
   current_cold_finalized_ = true;
+  if (reopen_direct && use_direct_reads_) {
+    Status seal_s = SealCurrentColdSegmentReaderLocked();
+    if (!seal_s.ok()) {
+      std::fprintf(
+          stderr,
+          "[HaLog][VLogManager] WARN: failed to reopen sealed cold log %s "
+          "with O_DIRECT: %s; keeping existing reader\n",
+          GetColdLogFileName(current_cold_file_number_).c_str(),
+          seal_s.ToString().c_str());
+    }
+  }
+  return Status::OK();
+}
+
+Status VLogManager::SealCurrentColdSegmentReaderLocked() {
+  if (!current_cold_segment_) {
+    return Status::OK();
+  }
+  const std::string path = GetColdLogFileName(current_cold_file_number_);
+  std::unique_ptr<RandomAccessFile> new_reader;
+  Status s = OpenSealedReader(path, &new_reader);
+  if (!s.ok()) {
+    return s;
+  }
+  auto new_segment = std::make_shared<ColdSegment>();
+  new_segment->reader = std::move(new_reader);
+  new_segment->blocks = current_cold_segment_->blocks;
+  {
+    std::unique_lock<std::shared_mutex> rlock(cold_readers_mutex_);
+    cold_readers_[current_cold_file_number_] = new_segment;
+  }
+  current_cold_segment_ = new_segment;
   return Status::OK();
 }
 
@@ -605,7 +669,7 @@ Status VLogManager::CreateNewColdSegmentLocked() {
   if (!s.ok()) {
     return s;
   }
-  s = env_->NewRandomAccessFile(path, &reader, opts);
+  s = OpenBufferedReader(path, &reader);
   if (!s.ok()) {
     writer->Close().PermitUncheckedError();
     return s;
@@ -627,7 +691,7 @@ Status VLogManager::CreateNewColdSegmentLocked() {
 }
 
 Status VLogManager::RotateColdLogLocked() {
-  Status s = FinalizeCurrentColdSegmentLocked();
+  Status s = FinalizeCurrentColdSegmentLocked(/*reopen_direct=*/true);
   if (!s.ok()) {
     return s;
   }
@@ -640,9 +704,8 @@ Status VLogManager::OpenColdReaderIfNeeded(uint64_t file_number) {
     return Status::OK();
   }
   const std::string path = GetColdLogFileName(file_number);
-  EnvOptions opts;
   std::unique_ptr<RandomAccessFile> reader;
-  Status s = env_->NewRandomAccessFile(path, &reader, opts);
+  Status s = OpenSealedReader(path, &reader);
   if (!s.ok()) {
     return s;
   }
@@ -655,18 +718,17 @@ Status VLogManager::OpenColdReaderIfNeeded(uint64_t file_number) {
     return Status::Corruption("VLogManager: cold log too small for footer");
   }
 
-  // 读取 Footer
-  std::string footer_buf(kColdLogFooterSize, '\0');
-  Slice footer_slice;
-  s = reader->Read(file_size - kColdLogFooterSize, kColdLogFooterSize,
-                   &footer_slice, &footer_buf[0]);
+  // 读取 Footer（通过 ReadExact 兼容 O_DIRECT 对齐读取）
+  std::string footer_buf;
+  s = ReadExact(*reader, file_size - kColdLogFooterSize, kColdLogFooterSize,
+                &footer_buf);
   if (!s.ok()) {
     return s;
   }
-  if (footer_slice.size() != kColdLogFooterSize) {
+  if (footer_buf.size() != kColdLogFooterSize) {
     return Status::Corruption("VLogManager: short read on cold log footer");
   }
-  Slice fs(footer_slice.data(), footer_slice.size());
+  Slice fs(footer_buf.data(), footer_buf.size());
   uint64_t index_offset = 0;
   uint64_t index_size = 0;
   uint32_t magic = 0;
@@ -685,18 +747,17 @@ Status VLogManager::OpenColdReaderIfNeeded(uint64_t file_number) {
     return Status::Corruption("VLogManager: cold log index too large");
   }
 
-  // 读取索引块
-  std::string index_buf(static_cast<size_t>(index_size), '\0');
-  Slice index_slice;
-  s = reader->Read(index_offset, static_cast<size_t>(index_size),
-                   &index_slice, &index_buf[0]);
+  // 读取索引块（通过 ReadExact 兼容 O_DIRECT 对齐读取）
+  std::string index_buf;
+  s = ReadExact(*reader, index_offset, static_cast<size_t>(index_size),
+                &index_buf);
   if (!s.ok()) {
     return s;
   }
-  if (index_slice.size() != index_size) {
+  if (index_buf.size() != index_size) {
     return Status::Corruption("VLogManager: short read on cold log index");
   }
-  Slice is(index_slice.data(), index_slice.size());
+  Slice is(index_buf.data(), index_buf.size());
   uint32_t index_magic = 0;
   uint32_t num_blocks = 0;
   if (!GetFixed32(&is, &index_magic) || !GetFixed32(&is, &num_blocks)) {
@@ -748,8 +809,7 @@ Status VLogManager::OpenHotReaderIfNeeded(uint64_t file_number) {
   }
   const std::string path = GetHotLogFileName(file_number);
   std::unique_ptr<RandomAccessFile> reader;
-  EnvOptions opts;
-  Status s = env_->NewRandomAccessFile(path, &reader, opts);
+  Status s = OpenSealedReader(path, &reader);
   if (!s.ok()) {
     return Status::NotFound(s.ToString());
   }
@@ -793,7 +853,7 @@ uint64_t VLogManager::RotateHotLog(uint64_t wal_log_number) {
     current_hot_file_number_ = old_file_number;
     return old_file_number;
   }
-  s = env_->NewRandomAccessFile(new_hot_path, &new_reader, opts);
+  s = OpenBufferedReader(new_hot_path, &new_reader);
   if (!s.ok()) {
     HALOG_LOG(
         "[HaLog][VLogManager] RotateHotLog failed to create reader: %s\n",
@@ -826,10 +886,41 @@ Status VLogManager::MarkLogForDeletion(uint64_t file_number,
   auto writer_it = hot_writers_.find(file_number);
   if (writer_it != hot_writers_.end()) {
     WritableFile* old_writer = writer_it->second.get();
+    Status flush_s = old_writer->Flush();
+    if (!flush_s.ok() && !flush_s.IsNotSupported()) {
+      HALOG_LOG("[HaLog][VLogManager] flush hot log %s failed: %s\n",
+                GetHotLogFileName(file_number).c_str(),
+                flush_s.ToString().c_str());
+    }
+    Status sync_s = old_writer->Sync();
+    if (!sync_s.ok() && !sync_s.IsNotSupported()) {
+      HALOG_LOG("[HaLog][VLogManager] sync hot log %s failed: %s\n",
+                GetHotLogFileName(file_number).c_str(),
+                sync_s.ToString().c_str());
+    }
     old_writer->Close().PermitUncheckedError();
     hot_writers_.erase(writer_it);
     if (hot_writer_ == old_writer) {
       hot_writer_ = nullptr;
+    }
+  }
+
+  if (use_direct_reads_) {
+    // 已封口（已 fsync 并关闭 writer）的 Hot Log 重新以 O_DIRECT 打开；
+    // 失败时 OpenSealedReader 内部会记录警告并降级 buffered + fadvise。
+    const std::string hot_path = GetHotLogFileName(file_number);
+    std::unique_ptr<RandomAccessFile> sealed_reader;
+    Status rs = OpenSealedReader(hot_path, &sealed_reader);
+    if (rs.ok()) {
+      std::unique_lock<std::shared_mutex> rlock(hot_readers_mutex_);
+      hot_readers_[file_number] =
+          std::shared_ptr<RandomAccessFile>(std::move(sealed_reader));
+    } else {
+      std::fprintf(
+          stderr,
+          "[HaLog][VLogManager] WARN: failed to reopen sealed hot log %s: "
+          "%s\n",
+          hot_path.c_str(), rs.ToString().c_str());
     }
   }
 
@@ -955,6 +1046,146 @@ void VLogManager::OnHotValueInlined(uint32_t file_id, uint32_t size) {
           static_cast<unsigned>(file_id));
     }
   }
+}
+
+Status VLogManager::OpenBufferedReader(
+    const std::string& path,
+    std::unique_ptr<RandomAccessFile>* reader) const {
+  if (reader == nullptr) {
+    return Status::InvalidArgument("VLogManager: reader is nullptr");
+  }
+  EnvOptions opts;
+  std::unique_ptr<RandomAccessFile> opened;
+  Status s = env_->NewRandomAccessFile(path, &opened, opts);
+  if (!s.ok()) {
+    return s;
+  }
+  // 活跃文件与 buffered 降级读取统一禁用内核顺序预读放大
+  opened->Hint(RandomAccessFile::RANDOM);
+  *reader = std::move(opened);
+  return Status::OK();
+}
+
+Status VLogManager::OpenSealedReader(
+    const std::string& path,
+    std::unique_ptr<RandomAccessFile>* reader) const {
+  if (reader == nullptr) {
+    return Status::InvalidArgument("VLogManager: reader is nullptr");
+  }
+  if (use_direct_reads_) {
+    EnvOptions direct_opts;
+    direct_opts.use_direct_reads = true;
+    std::unique_ptr<RandomAccessFile> direct_reader;
+    Status s = env_->NewRandomAccessFile(path, &direct_reader, direct_opts);
+    if (s.ok()) {
+      *reader = std::move(direct_reader);
+      return Status::OK();
+    }
+    WarnDirectIoFallback(path, s);
+  }
+  return OpenBufferedReader(path, reader);
+}
+
+Status VLogManager::ReadExact(const RandomAccessFile& reader, uint64_t offset,
+                              size_t len, std::string* result) const {
+  if (result == nullptr) {
+    return Status::InvalidArgument("VLogManager: result is nullptr");
+  }
+  if (len == 0) {
+    result->clear();
+    return Status::OK();
+  }
+  if (!reader.use_direct_io()) {
+    result->resize(len);
+    Slice read_slice;
+    Status s = reader.Read(offset, len, &read_slice, &(*result)[0]);
+    if (!s.ok()) {
+      return s;
+    }
+    if (read_slice.size() != len) {
+      return Status::Corruption("VLogManager: short read from vlog file");
+    }
+    if (read_slice.data() != result->data()) {
+      result->assign(read_slice.data(), read_slice.size());
+    }
+    return Status::OK();
+  }
+
+  // Direct I/O：offset/len/缓冲区都必须满足对齐要求。
+  size_t align = static_cast<size_t>(kHaLogDirectIoAlignment);
+  const size_t required_align = reader.GetRequiredBufferAlignment();
+  if (required_align > align) {
+    align = required_align;
+  }
+  if (align == 0 || (align & (align - 1)) != 0) {
+    align = static_cast<size_t>(kHaLogDirectIoAlignment);
+  }
+  if (len > std::numeric_limits<uint64_t>::max() - offset) {
+    return Status::InvalidArgument("VLogManager: read range overflow");
+  }
+  const uint64_t align_mask = static_cast<uint64_t>(align - 1);
+  const uint64_t aligned_off = offset & ~align_mask;
+  const uint64_t end = offset + len;
+  if (end > std::numeric_limits<uint64_t>::max() - align_mask) {
+    return Status::InvalidArgument("VLogManager: aligned read overflow");
+  }
+  const uint64_t aligned_end = (end + align_mask) & ~align_mask;
+  const uint64_t aligned_len_u64 = aligned_end - aligned_off;
+  if (aligned_len_u64 > std::numeric_limits<size_t>::max()) {
+    return Status::InvalidArgument("VLogManager: aligned read too large");
+  }
+  const size_t aligned_len = static_cast<size_t>(aligned_len_u64);
+
+  alignas(4096) char stack_buf[kHaLogMaxStackDirectBufferSize];
+  char* buf = stack_buf;
+  std::vector<char> heap_buf;
+  if (aligned_len > sizeof(stack_buf) || align > 4096) {
+    heap_buf.resize(aligned_len + align);
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(heap_buf.data());
+    const uintptr_t aligned_raw =
+        (raw + align - 1) & ~static_cast<uintptr_t>(align - 1);
+    buf = reinterpret_cast<char*>(aligned_raw);
+  }
+
+  // 循环处理短读；Direct I/O 下不足一个对齐块的短读只应出现在文件末尾。
+  // PosixRandomAccessFile::Read 内部已对 EINTR 进行重试。
+  size_t bytes_read = 0;
+  while (bytes_read < aligned_len) {
+    Slice read_slice;
+    const size_t remaining = aligned_len - bytes_read;
+    Status s = reader.Read(aligned_off + bytes_read, remaining, &read_slice,
+                           buf + bytes_read);
+    if (!s.ok()) {
+      return s;
+    }
+    if (read_slice.size() == 0) {
+      break;
+    }
+    if (read_slice.size() > remaining) {
+      return Status::Corruption(
+          "VLogManager: direct read returned more bytes than requested");
+    }
+    if (read_slice.data() != buf + bytes_read) {
+      std::memmove(buf + bytes_read, read_slice.data(), read_slice.size());
+    }
+    bytes_read += read_slice.size();
+    if ((bytes_read % align) != 0) {
+      // 非对齐尾读发生在 EOF，继续读不会得到更多数据
+      break;
+    }
+  }
+
+  const size_t head = static_cast<size_t>(offset - aligned_off);
+  if (len > std::numeric_limits<size_t>::max() - head) {
+    return Status::InvalidArgument("VLogManager: read head overflow");
+  }
+  const size_t required = head + len;
+  if (bytes_read < required) {
+    return Status::Corruption(
+        "VLogManager: short read (EOF) from O_DIRECT vlog file");
+  }
+  result->assign(buf + head, len);
+  return Status::OK();
 }
 
 bool VLogManager::CompressColdBlock(const Slice& raw, CompressionType type,

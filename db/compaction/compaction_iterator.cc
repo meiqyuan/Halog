@@ -1304,7 +1304,7 @@ void CompactionIterator::PrepareOutput() {
             return;
           }
 
-          const uint16_t heat = predictor_->EstimateHeat(user_key());
+          const uint16_t heat = predictor_->Estimate(user_key());
           bool promote = ptr.is_hot();  // 漏网的 Hot 指针必须晋升
           if (!promote) {
             if (cost_model_ != nullptr) {
@@ -1313,6 +1313,7 @@ void CompactionIterator::PrepareOutput() {
               cost_model_->ComputeThresholds(ptr.size, remaining_wa_,
                                              cache_miss_rate_, &tau_down,
                                              &tau_up);
+              vlog_manager_->UpdateCachedTauUp(tau_up);
               promote = heat > tau_up;
             } else {
               promote = predictor_->IsHot(user_key());
@@ -1357,7 +1358,8 @@ void CompactionIterator::PrepareOutput() {
             cost_model_->ComputeThresholds(value_size, remaining_wa_,
                                            cache_miss_rate_, &tau_down,
                                            &tau_up);
-            const uint16_t heat = predictor_->EstimateHeat(user_key());
+            vlog_manager_->UpdateCachedTauUp(tau_up);
+            const uint16_t heat = predictor_->Estimate(user_key());
             if (std::getenv("ROCKSDB_HALOG_DEBUG") != nullptr) {
               std::fprintf(
                   stderr,

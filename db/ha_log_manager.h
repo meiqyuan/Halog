@@ -55,9 +55,12 @@ class VLogManager {
   static constexpr size_t kColdLogFooterSize = 20;
   static constexpr uint32_t kColdLogIndexMagic = 0x48414958U;  // "HAIX"
 
-  // 在 dir 目录下管理 halog_hot_*.vlog 与 halog_cold_*.vlog
+  // 在 dir 目录下管理 halog_hot_*.vlog 与 halog_cold_*.vlog。
+  // use_direct_reads: 已封口（不可变）的 .vlog 文件使用 O_DIRECT 读取，
+  // 活跃（仍可写）文件保持 buffered 读并设置 POSIX_FADV_RANDOM。
   explicit VLogManager(Env* env, const std::string& dir,
-                       CompressionType cold_compression = kNoCompression);
+                       CompressionType cold_compression = kNoCompression,
+                       bool use_direct_reads = false);
   ~VLogManager();
 
   VLogManager(const VLogManager&) = delete;
@@ -109,6 +112,25 @@ class VLogManager {
   // 在 Hot pointer 被 Flush/Compaction 成功内联时，释放对底层文件的物理引用
   void OnHotValueInlined(uint32_t file_id, uint32_t size);
 
+  bool use_direct_reads() const { return use_direct_reads_; }
+
+  // Put 阶段与 Flush/Compaction 代价模型共享的动态热阈值缓存（无锁原子）。
+  // 写入路径使用 heat > GetCachedTauUp() 判定热 Key，与 Flush/Compaction 的
+  // heat > tau_up 口径保持一致。缓存值下限为 kMinCachedTauUp。
+  static constexpr double kMinCachedTauUp = 2.0;
+  void UpdateCachedTauUp(double tau_up) {
+    if (!(tau_up >= kMinCachedTauUp)) {
+      tau_up = kMinCachedTauUp;
+    }
+    if (tau_up > 65535.0) {
+      tau_up = 65535.0;
+    }
+    cached_tau_up_.store(tau_up, std::memory_order_relaxed);
+  }
+  double GetCachedTauUp() const {
+    return cached_tau_up_.load(std::memory_order_relaxed);
+  }
+
  private:
   struct ColdBlockMeta {
     uint64_t logical_start = 0;
@@ -138,7 +160,9 @@ class VLogManager {
 
   // 以下 Cold 辅助函数调用时需持有 cold_mutex_
   Status FlushActiveColdBlockLocked();
-  Status FinalizeCurrentColdSegmentLocked();
+  // reopen_direct=true 时在关闭 writer / fsync 后，将已封口段 reader
+  // 重新以 O_DIRECT 打开（失败则降级为 buffered + POSIX_FADV_RANDOM）。
+  Status FinalizeCurrentColdSegmentLocked(bool reopen_direct = false);
   Status WriteColdIndexAndFooterLocked();
   Status CreateNewColdSegmentLocked();
   Status RotateColdLogLocked();
@@ -146,6 +170,21 @@ class VLogManager {
   // reader 懒打开（分别需持有 hot_readers_mutex_ / cold_readers_mutex_ 独占锁）
   Status OpenColdReaderIfNeeded(uint64_t file_number);
   Status OpenHotReaderIfNeeded(uint64_t file_number);
+
+  // 活跃文件：buffered 打开并设置 POSIX_FADV_RANDOM
+  Status OpenBufferedReader(const std::string& path,
+                            std::unique_ptr<RandomAccessFile>* reader) const;
+  // 已封口文件：use_direct_reads_ 时尝试 O_DIRECT 打开，失败记录警告并
+  // 降级为 buffered + POSIX_FADV_RANDOM；否则直接 buffered + fadvise。
+  Status OpenSealedReader(const std::string& path,
+                          std::unique_ptr<RandomAccessFile>* reader) const;
+  // 精确读取 [offset, offset+len)。direct reader 时自动按 4096 对齐
+  // offset/len 与缓冲区（<=16KB 使用栈上 alignas(4096) buffer，否则堆分配），
+  // 并校验 EOF 短读 / 返回实际字节数。
+  Status ReadExact(const RandomAccessFile& reader, uint64_t offset, size_t len,
+                   std::string* result) const;
+  // 将 current_cold_segment_ 的 reader 替换为已封口 reader（持 cold_mutex_）
+  Status SealCurrentColdSegmentReaderLocked();
 
   bool CompressColdBlock(const Slice& raw, CompressionType type,
                          std::string* out, CompressionType* used_type) const;
@@ -159,6 +198,10 @@ class VLogManager {
   Env* const env_;
   const std::string dir_;
   CompressionType cold_compression_ = kNoCompression;
+  const bool use_direct_reads_ = false;
+  // Put 路由阈值缓存：默认 7.0，配合写入路径严格大于判断 (heat > tau_up)
+  // 等价于历史 hot_threshold=8 (heat >= 8)。
+  std::atomic<double> cached_tau_up_{7.0};
 
   // --- Hot Log ---
   uint64_t current_hot_file_number_ = 1;

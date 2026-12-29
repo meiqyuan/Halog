@@ -439,7 +439,9 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
           : vlog_(vlog), predictor_(predictor), anchor_(anchor) {}
 
       Status PutCF(uint32_t cf, const Slice& key, const Slice& value) override {
-        const bool is_hot = predictor_->IsHot(key);
+        const double tau_up = vlog_->GetCachedTauUp();
+        const bool is_hot =
+            static_cast<double>(predictor_->Estimate(key)) > tau_up;
         HaLogPointer ptr;
         Status s = vlog_->Append(value, is_hot, &ptr);
         if (!s.ok()) {
@@ -451,7 +453,9 @@ Status DBImpl::WriteImpl(const WriteOptions& write_options,
 
       Status TimedPutCF(uint32_t cf, const Slice& key, const Slice& value,
                         uint64_t write_time) override {
-        const bool is_hot = predictor_->IsHot(key);
+        const double tau_up = vlog_->GetCachedTauUp();
+        const bool is_hot =
+            static_cast<double>(predictor_->Estimate(key)) > tau_up;
         HaLogPointer ptr;
         Status s = vlog_->Append(value, is_hot, &ptr);
         if (!s.ok()) {

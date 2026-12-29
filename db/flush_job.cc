@@ -163,7 +163,8 @@ class HaLogFlushIterator : public InternalIterator {
         uint16_t tau_up = 0;
         cost_model_->ComputeThresholds(ptr.size, remaining_wa_,
                                        cache_miss_rate_, &tau_down, &tau_up);
-        const uint16_t heat = predictor_->EstimateHeat(user_key);
+        vlog_manager_->UpdateCachedTauUp(tau_up);
+        const uint16_t heat = predictor_->Estimate(user_key);
         is_hot_now = heat > tau_up;
       } else {
         is_hot_now = predictor_->IsHot(user_key);
