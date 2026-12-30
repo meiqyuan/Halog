@@ -9,10 +9,13 @@
 #include "db/ha_log_manager.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -933,6 +936,165 @@ TEST_F(HaLogTest, ColdLogDirectIOPreciseReadAcrossPagesAndEOF) {
       ASSERT_OK(manager.Read(rec.ptr, &out));
       ASSERT_EQ(out, rec.value);
     }
+  }
+}
+
+TEST_F(HaLogTest, ColdLogConcurrentRotationAsyncSealStress) {
+  const std::string dir = NewCleanDir("cold_concurrent_async_seal");
+  auto count_open_fds = [this]() {
+    std::vector<std::string> children;
+    Status s = env_->GetChildren("/proc/self/fd", &children);
+    if (!s.ok()) {
+      return -1;
+    }
+    int count = 0;
+    for (const auto& child : children) {
+      if (child != "." && child != "..") {
+        ++count;
+      }
+    }
+    return count;
+  };
+  int baseline_fds = count_open_fds();
+  baseline_fds = count_open_fds();
+
+  const int kNumRecords = 800;
+  const uint64_t kRotateSize = 128 * 1024;
+  const size_t kSizes[] = {100, 4096, 4112, 12000};
+  std::vector<std::string> values(kNumRecords);
+  for (int i = 0; i < kNumRecords; ++i) {
+    const size_t size = kSizes[i % 4];
+    std::string value(size, '\0');
+    for (size_t j = 0; j < size; ++j) {
+      value[j] = static_cast<char>(
+          (static_cast<uint64_t>(i) * 131u + j * 17u + (j >> 8)) & 0xFFu);
+    }
+    values[i] = std::move(value);
+  }
+  std::vector<HaLogPointer> ptrs(kNumRecords);
+
+  {
+    VLogManager manager(env_, dir, kNoCompression,
+                        /*use_direct_reads=*/true, kRotateSize);
+    ASSERT_TRUE(manager.use_direct_reads());
+    ASSERT_OK(manager.Open());
+
+    std::atomic<uint64_t> published{0};
+    std::atomic<bool> writer_done{false};
+    std::atomic<bool> failed{false};
+    std::atomic<uint64_t> total_reads{0};
+    std::mutex err_mutex;
+    std::string err_msg;
+    auto record_error = [&](const std::string& msg) {
+      if (!failed.exchange(true, std::memory_order_acq_rel)) {
+        std::lock_guard<std::mutex> lock(err_mutex);
+        err_msg = msg;
+      }
+    };
+
+    const int kNumReaders = 4;
+    std::vector<std::thread> readers;
+    readers.reserve(kNumReaders);
+    for (int r = 0; r < kNumReaders; ++r) {
+      readers.emplace_back([&, r]() {
+        uint64_t state = static_cast<uint64_t>(r) * 0x9e3779b97f4a7c15ULL + 1;
+        auto check_one = [&](uint64_t idx) -> bool {
+          std::string out;
+          Status s = manager.Read(ptrs[idx], &out);
+          if (!s.ok()) {
+            record_error("Read failed for idx " + std::to_string(idx) + ": " +
+                         s.ToString());
+            return false;
+          }
+          if (out != values[idx]) {
+            record_error("Read mismatch for idx " + std::to_string(idx));
+            return false;
+          }
+          total_reads.fetch_add(1, std::memory_order_relaxed);
+          return true;
+        };
+
+        while (!writer_done.load(std::memory_order_acquire)) {
+          const uint64_t count = published.load(std::memory_order_acquire);
+          if (count == 0) {
+            std::this_thread::yield();
+            continue;
+          }
+          state ^= state << 13;
+          state ^= state >> 7;
+          state ^= state << 17;
+          if (!check_one(state % count)) {
+            break;
+          }
+        }
+        // writer 完成后做一次完整校验，覆盖已封口/正在异步封口的段
+        if (!failed.load(std::memory_order_acquire)) {
+          const uint64_t count = published.load(std::memory_order_acquire);
+          for (uint64_t idx = 0; idx < count; ++idx) {
+            if (!check_one(idx)) {
+              break;
+            }
+          }
+        }
+      });
+    }
+
+    std::thread writer([&]() {
+      for (int i = 0; i < kNumRecords; ++i) {
+        HaLogPointer ptr;
+        Status s = manager.Append(Slice(values[i]), /*is_hot=*/false, &ptr);
+        if (!s.ok()) {
+          record_error("Append failed for idx " + std::to_string(i) + ": " +
+                       s.ToString());
+          break;
+        }
+        ptrs[i] = ptr;
+        published.store(static_cast<uint64_t>(i + 1),
+                        std::memory_order_release);
+      }
+      writer_done.store(true, std::memory_order_release);
+    });
+
+    writer.join();
+    for (auto& t : readers) {
+      t.join();
+    }
+    if (failed.load(std::memory_order_acquire)) {
+      std::lock_guard<std::mutex> lock(err_mutex);
+      FAIL() << err_msg;
+    }
+    ASSERT_EQ(published.load(std::memory_order_acquire),
+              static_cast<uint64_t>(kNumRecords));
+    // 等待所有异步封口任务完成并检查后台错误状态
+    ASSERT_OK(manager.FlushColdLog());
+
+    for (int i = 0; i < kNumRecords; ++i) {
+      std::string out;
+      ASSERT_OK(manager.Read(ptrs[i], &out));
+      ASSERT_EQ(out, values[i]);
+    }
+  }
+
+  int after_first_fds = count_open_fds();
+  if (baseline_fds >= 0 && after_first_fds >= 0) {
+    EXPECT_EQ(after_first_fds, baseline_fds);
+  }
+
+  // 重开后读取所有已封口段（懒加载 O_DIRECT reader），逐字节一致
+  {
+    VLogManager manager(env_, dir, kNoCompression,
+                        /*use_direct_reads=*/true, kRotateSize);
+    ASSERT_OK(manager.Open());
+    for (int i = 0; i < kNumRecords; ++i) {
+      std::string out;
+      ASSERT_OK(manager.Read(ptrs[i], &out));
+      ASSERT_EQ(out, values[i]);
+    }
+  }
+
+  int after_second_fds = count_open_fds();
+  if (baseline_fds >= 0 && after_second_fds >= 0) {
+    EXPECT_EQ(after_second_fds, baseline_fds);
   }
 }
 

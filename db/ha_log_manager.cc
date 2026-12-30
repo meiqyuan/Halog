@@ -85,27 +85,31 @@ void WarnDirectIoFallback(const std::string& path, const Status& s) {
 
 VLogManager::VLogManager(Env* env, const std::string& dir,
                          CompressionType cold_compression,
-                         bool use_direct_reads)
+                         bool use_direct_reads, uint64_t cold_rotation_size)
     : env_(env),
       dir_(dir),
       cold_compression_(cold_compression),
-      use_direct_reads_(use_direct_reads) {}
+      use_direct_reads_(use_direct_reads),
+      cold_rotation_size_(cold_rotation_size == 0 ? kColdLogRotationSize
+                                                   : cold_rotation_size) {
+  // 单个轻量后台封口线程：负责 Cold 段 Flush/Sync/Close/O_DIRECT 重开，
+  // 避免 64MB Sync 阻塞写线程或读线程。
+  cold_seal_thread_ = std::thread([this]() { ColdSealLoop(); });
+}
 
 VLogManager::~VLogManager() {
-  // 关闭当前 Cold 段并追加索引块与 Footer，保证正常关闭后可被重启读取。
-  {
-    std::lock_guard<std::mutex> lock(cold_mutex_);
-    if (current_cold_writer_) {
-      Status s = FinalizeCurrentColdSegmentLocked();
-      if (!s.ok()) {
-        HALOG_LOG("[HaLog][VLogManager] finalize cold segment failed: %s\n",
-                  s.ToString().c_str());
-      }
-      if (current_cold_writer_) {
-        current_cold_writer_->Close().PermitUncheckedError();
-        current_cold_writer_.reset();
-      }
-    }
+  // 同步封口当前 Cold 段，并等待队列中全部已提交的 ColdSealTask 完成，
+  // 最后停止并 join 后台线程；Finalize 内部不在持有 cold_mutex_ 时等待。
+  Status s = FinalizeCurrentColdSegmentLocked(/*reopen_direct=*/false);
+  if (!s.ok()) {
+    std::fprintf(stderr,
+                 "[HaLog][VLogManager] finalize cold segment on close failed: "
+                 "%s\n",
+                 s.ToString().c_str());
+  }
+  if (current_cold_writer_) {
+    current_cold_writer_->Close().PermitUncheckedError();
+    current_cold_writer_.reset();
   }
   {
     std::lock_guard<std::recursive_mutex> lock(hot_mutex_);
@@ -140,7 +144,10 @@ Status VLogManager::Open() {
     }
   }
   current_hot_file_number_ = max_hot_number + 1;
-  current_cold_file_number_ = max_cold_number + 1;
+  {
+    std::unique_lock<std::shared_mutex> active_lock(cold_active_mutex_);
+    current_cold_file_number_ = max_cold_number + 1;
+  }
 
   EnvOptions opts;
 
@@ -169,16 +176,22 @@ Status VLogManager::Open() {
   hot_offset_ = 0;
 
   // 创建新的当前 Cold 段
-  current_cold_writer_.reset();
-  current_cold_segment_.reset();
-  cold_logical_offset_ = 0;
-  cold_active_block_start_ = 0;
-  cold_physical_offset_ = 0;
-  active_block_buf_.clear();
-  current_cold_finalized_ = false;
-  s = CreateNewColdSegmentLocked();
-  if (!s.ok()) {
-    return s;
+  {
+    std::lock_guard<std::mutex> cold_lock(cold_mutex_);
+    current_cold_writer_.reset();
+    current_cold_segment_.reset();
+    cold_physical_offset_ = 0;
+    current_cold_finalized_ = false;
+    {
+      std::unique_lock<std::shared_mutex> active_lock(cold_active_mutex_);
+      cold_logical_offset_ = 0;
+      cold_active_block_start_ = 0;
+      active_block_buf_.clear();
+    }
+    s = CreateNewColdSegmentLocked(current_cold_file_number_);
+    if (!s.ok()) {
+      return s;
+    }
   }
   return Status::OK();
 }
@@ -230,48 +243,79 @@ Status VLogManager::AppendHot(const Slice& value, HaLogPointer* out_ptr) {
 }
 
 Status VLogManager::AppendCold(const Slice& value, HaLogPointer* out_ptr) {
-  std::lock_guard<std::mutex> lock(cold_mutex_);
+  Status seal_err = GetColdSealError();
+  if (!seal_err.ok()) {
+    return seal_err;
+  }
+
+  std::unique_ptr<ColdSealTask> seal_task;
+  std::unique_lock<std::mutex> lock(cold_mutex_);
+  seal_err = GetColdSealError();
+  if (!seal_err.ok()) {
+    return seal_err;
+  }
   if (!current_cold_writer_ || !current_cold_segment_) {
     return Status::IOError("VLogManager: cold writer not open");
   }
   const size_t size = value.size();
 
-  // 64MB 段轮换（仅当当前段已有数据时轮换，避免超大单条记录死循环）
-  if (cold_logical_offset_ > 0 &&
-      cold_logical_offset_ + size > kColdLogRotationSize) {
-    Status s = RotateColdLogLocked();
+  // 段轮换（仅当当前段已有数据时轮换，避免超大单条记录死循环）
+  uint64_t logical_offset = 0;
+  {
+    std::shared_lock<std::shared_mutex> active_rlock(cold_active_mutex_);
+    logical_offset = cold_logical_offset_;
+  }
+  if (logical_offset > 0 &&
+      logical_offset + size > cold_rotation_size_) {
+    Status s = RotateColdLogLocked(&seal_task);
     if (!s.ok()) {
       return s;
     }
   }
 
   // 当前活跃块将超过目标大小时先落盘
-  if (!active_block_buf_.empty() &&
-      active_block_buf_.size() + size > kColdLogDataBlockSize) {
+  size_t active_size = 0;
+  {
+    std::shared_lock<std::shared_mutex> active_rlock(cold_active_mutex_);
+    active_size = active_block_buf_.size();
+  }
+  if (active_size > 0 && active_size + size > kColdLogDataBlockSize) {
     Status s = FlushActiveColdBlockLocked();
     if (!s.ok()) {
       return s;
     }
   }
 
-  if (active_block_buf_.empty()) {
-    cold_active_block_start_ = cold_logical_offset_;
+  HaLogPointer ptr;
+  const size_t old_buf_size = active_size;
+  uint64_t old_active_start = 0;
+  {
+    std::unique_lock<std::shared_mutex> active_wlock(cold_active_mutex_);
+    if (active_block_buf_.empty()) {
+      cold_active_block_start_ = cold_logical_offset_;
+    }
+    old_active_start = cold_active_block_start_;
+    ptr.flags = 0;  // 1=Hot，0=Cold
+    ptr.file_id = static_cast<uint32_t>(current_cold_file_number_);
+    ptr.offset = cold_logical_offset_;
+    ptr.size = static_cast<uint32_t>(size);
+    active_block_buf_.append(value.data(), value.size());
+    cold_logical_offset_ += size;
   }
 
-  HaLogPointer ptr;
-  ptr.flags = 0;  // 1=Hot，0=Cold
-  ptr.file_id = static_cast<uint32_t>(current_cold_file_number_);
-  ptr.offset = cold_logical_offset_;
-  ptr.size = static_cast<uint32_t>(size);
-
-  const size_t old_buf_size = active_block_buf_.size();
-  active_block_buf_.append(value.data(), value.size());
-  cold_logical_offset_ += size;
-
-  if (active_block_buf_.size() >= kColdLogDataBlockSize) {
+  bool need_flush = false;
+  {
+    std::shared_lock<std::shared_mutex> active_rlock(cold_active_mutex_);
+    need_flush = active_block_buf_.size() >= kColdLogDataBlockSize;
+  }
+  if (need_flush) {
     Status s = FlushActiveColdBlockLocked();
     if (!s.ok()) {
+      std::unique_lock<std::shared_mutex> active_wlock(cold_active_mutex_);
       active_block_buf_.resize(old_buf_size);
+      if (old_buf_size == 0) {
+        cold_active_block_start_ = old_active_start;
+      }
       cold_logical_offset_ -= size;
       return s;
     }
@@ -285,6 +329,15 @@ Status VLogManager::AppendCold(const Slice& value, HaLogPointer* out_ptr) {
         static_cast<unsigned>(ptr.size));
   }
   *out_ptr = ptr;
+
+  // 写线程不在 cold_mutex_ 内等待封口队列背压；ReadCold 也不依赖 cold_mutex_。
+  lock.unlock();
+  if (seal_task) {
+    Status enqueue_s = EnqueueColdSealTask(std::move(*seal_task));
+    if (!enqueue_s.ok()) {
+      return enqueue_s;
+    }
+  }
   return Status::OK();
 }
 
@@ -363,86 +416,55 @@ Status VLogManager::ReadCold(const HaLogPointer& ptr, std::string* result) {
       segment = it->second;
     }
   }
-  if (!segment || !segment->reader) {
+  if (!segment) {
     return Status::IOError(
         "VLogManager: cold reader not open or file_id invalid");
   }
 
-  auto find_block = [](const std::vector<ColdBlockMeta>& blocks,
-                       uint64_t logical_offset,
-                       uint32_t size) -> const ColdBlockMeta* {
-    if (blocks.empty()) {
-      return nullptr;
-    }
-    auto it = std::upper_bound(
-        blocks.begin(), blocks.end(), logical_offset,
-        [](uint64_t offset, const ColdBlockMeta& block) {
-          return offset < block.logical_start;
-        });
-    if (it == blocks.begin()) {
-      return nullptr;
-    }
-    --it;
-    if (logical_offset < it->logical_start) {
-      return nullptr;
-    }
-    const uint64_t internal = logical_offset - it->logical_start;
-    if (internal + size > it->uncompressed_size) {
-      return nullptr;
-    }
-    return &*it;
-  };
-
-  ColdBlockMeta block;
-  bool have_block = false;
+  // 活跃块内存读取：仅短暂持有 cold_active_mutex_ 读锁，不接触 cold_mutex_，
+  // 也不会被后台 Flush/Sync/O_DIRECT 重开阻塞。
   {
-    std::lock_guard<std::mutex> lock(cold_mutex_);
-    if (ptr.file_id == current_cold_file_number_ && !current_cold_finalized_) {
+    std::shared_lock<std::shared_mutex> active_rlock(cold_active_mutex_);
+    if (ptr.file_id == current_cold_file_number_) {
+      const uint64_t active_size = active_block_buf_.size();
       const uint64_t active_start =
-          cold_logical_offset_ - active_block_buf_.size();
+          cold_logical_offset_ >= active_size
+              ? cold_logical_offset_ - active_size
+              : 0;
       if (ptr.offset >= active_start) {
-        if (ptr.offset - active_start + ptr.size >
-            active_block_buf_.size()) {
+        const uint64_t rel = ptr.offset - active_start;
+        if (rel > active_size ||
+            static_cast<uint64_t>(ptr.size) > active_size - rel) {
           return Status::Corruption(
               "VLogManager: cold pointer out of active block range");
         }
-        result->assign(active_block_buf_.data() +
-                           (ptr.offset - active_start),
-                       ptr.size);
+        result->assign(active_block_buf_.data() + rel, ptr.size);
         return Status::OK();
       }
-      const ColdBlockMeta* bm =
-          find_block(segment->blocks, ptr.offset, ptr.size);
-      if (bm == nullptr) {
-        return Status::Corruption(
-            "VLogManager: cold pointer not found in active segment blocks");
-      }
-      block = *bm;
-      have_block = true;
     }
   }
 
-  if (!have_block) {
-    const ColdBlockMeta* bm =
-        find_block(segment->blocks, ptr.offset, ptr.size);
-    if (bm == nullptr) {
-      return Status::Corruption(
-          "VLogManager: cold pointer not found in segment blocks");
-    }
-    block = *bm;
-    have_block = true;
+  // 已落盘块（活跃段旧块或已封口历史段）：只在查表时短暂持有段内
+  // blocks_mutex / reader_mutex，pread 过程不持有 cold_mutex_ 或 cold_readers_mutex_。
+  ColdBlockMeta block;
+  if (!FindColdBlockInSegment(*segment, ptr.offset, ptr.size, &block)) {
+    return Status::Corruption(
+        "VLogManager: cold pointer not found in segment blocks");
   }
-
-  return ReadColdBlockFromSegment(
-      *segment, block, ptr.offset - block.logical_start, ptr.size, result);
+  std::shared_ptr<RandomAccessFile> reader = GetColdSegmentReader(*segment);
+  if (!reader) {
+    return Status::Corruption(
+        "VLogManager: cold reader not open or file_id invalid");
+  }
+  return ReadColdBlockFromSegment(reader, block, ptr.offset - block.logical_start,
+                                  ptr.size, result);
 }
 
-Status VLogManager::ReadColdBlockFromSegment(const ColdSegment& segment,
-                                             const ColdBlockMeta& block,
-                                             uint64_t internal_offset,
-                                             uint32_t size,
-                                             std::string* result) const {
-  if (!segment.reader || block.compressed_size == 0) {
+Status VLogManager::ReadColdBlockFromSegment(
+    const std::shared_ptr<RandomAccessFile>& reader,
+    const ColdBlockMeta& block, uint64_t internal_offset, uint32_t size,
+    std::string* result) const {
+  if (!reader || block.compressed_size == 0) {
     return Status::Corruption("VLogManager: invalid cold block metadata");
   }
   if (internal_offset > block.uncompressed_size ||
@@ -466,13 +488,13 @@ Status VLogManager::ReadColdBlockFromSegment(const ColdSegment& segment,
             static_cast<uint64_t>(block.compressed_size) - internal_offset) {
       return Status::Corruption("VLogManager: cold record physical bounds");
     }
-    return ReadExact(*segment.reader, physical_off, size, result);
+    return ReadExact(*reader, physical_off, size, result);
   }
 
   // 压缩块：必须读取整块后解压再切片，保持原有整块解压语义。
   std::string raw;
-  Status s = ReadExact(*segment.reader, block.physical_offset,
-                       block.compressed_size, &raw);
+  Status s = ReadExact(*reader, block.physical_offset, block.compressed_size,
+                       &raw);
   if (!s.ok()) {
     return s;
   }
@@ -489,41 +511,59 @@ Status VLogManager::ReadColdBlockFromSegment(const ColdSegment& segment,
 }
 
 Status VLogManager::FlushColdLog() {
-  std::lock_guard<std::mutex> lock(cold_mutex_);
-  if (!current_cold_writer_ || current_cold_finalized_) {
-    return Status::OK();
+  Status s;
+  {
+    std::lock_guard<std::mutex> lock(cold_mutex_);
+    if (!current_cold_writer_ || current_cold_finalized_) {
+      s = Status::OK();
+    } else {
+      s = FlushActiveColdBlockLocked();
+      if (s.ok()) {
+        s = current_cold_writer_->Flush();
+        if (s.IsNotSupported()) {
+          s = Status::OK();
+        }
+      }
+      if (s.ok()) {
+        s = current_cold_writer_->Sync();
+        if (s.IsNotSupported()) {
+          s = Status::OK();
+        }
+      }
+    }
   }
-  Status s = FlushActiveColdBlockLocked();
   if (!s.ok()) {
     return s;
   }
-  s = current_cold_writer_->Flush();
-  if (!s.ok() && !s.IsNotSupported()) {
-    return s;
-  }
-  s = current_cold_writer_->Sync();
-  if (!s.ok() && !s.IsNotSupported()) {
-    return s;
-  }
-  return Status::OK();
+  // 显式同步落盘也等待此前轮换排队的异步封口任务完成，保证 Compaction
+  // 提交 MANIFEST 前引用到的 Cold 指针均已在旧段持久化。
+  WaitForPendingColdSeals();
+  return GetColdSealError();
 }
 
 Status VLogManager::FlushActiveColdBlockLocked() {
-  if (active_block_buf_.empty()) {
-    return Status::OK();
+  std::string uncompressed_buf;
+  uint64_t logical_start = 0;
+  {
+    std::shared_lock<std::shared_mutex> active_rlock(cold_active_mutex_);
+    if (active_block_buf_.empty()) {
+      return Status::OK();
+    }
+    uncompressed_buf = active_block_buf_;
+    logical_start = cold_active_block_start_;
   }
   if (!current_cold_writer_ || !current_cold_segment_) {
     return Status::IOError("VLogManager: cold writer not open");
   }
 
-  const size_t uncompressed_size = active_block_buf_.size();
+  const size_t uncompressed_size = uncompressed_buf.size();
   std::string stored;
   CompressionType used_type = kNoCompression;
   if (cold_compression_ != kNoCompression &&
       IsSupportedColdCompression(cold_compression_) &&
       CompressionTypeSupported(cold_compression_)) {
     std::string compressed;
-    if (CompressColdBlock(Slice(active_block_buf_), cold_compression_,
+    if (CompressColdBlock(Slice(uncompressed_buf), cold_compression_,
                           &compressed, &used_type)) {
       if (compressed.size() < uncompressed_size) {
         stored = std::move(compressed);
@@ -535,7 +575,7 @@ Status VLogManager::FlushActiveColdBlockLocked() {
     }
   }
   if (used_type == kNoCompression) {
-    stored = active_block_buf_;
+    stored = uncompressed_buf;
   }
   if (stored.size() > std::numeric_limits<uint32_t>::max() ||
       uncompressed_size > std::numeric_limits<uint32_t>::max()) {
@@ -543,20 +583,30 @@ Status VLogManager::FlushActiveColdBlockLocked() {
   }
 
   ColdBlockMeta block;
-  block.logical_start = cold_active_block_start_;
+  block.logical_start = logical_start;
   block.physical_offset = cold_physical_offset_;
   block.compressed_size = static_cast<uint32_t>(stored.size());
   block.uncompressed_size = static_cast<uint32_t>(uncompressed_size);
   block.compression = static_cast<uint8_t>(used_type);
 
+  // Append 写入 OS page cache；不持有 cold_active_mutex_ 读/写锁阻塞读线程
   Status s = current_cold_writer_->Append(Slice(stored));
   if (!s.ok()) {
     return s;
   }
   cold_physical_offset_ += stored.size();
-  current_cold_segment_->blocks.push_back(block);
-  active_block_buf_.clear();
-  cold_active_block_start_ = cold_logical_offset_;
+  {
+    std::unique_lock<std::shared_mutex> block_lock(
+        current_cold_segment_->blocks_mutex);
+    current_cold_segment_->blocks.push_back(block);
+  }
+  // 先发布块元数据，再清空活跃缓存并推进 active_start，保证读线程切换
+  // 路径时不会出现“内存中已无、块表中还没有”的窗口。
+  {
+    std::unique_lock<std::shared_mutex> active_wlock(cold_active_mutex_);
+    active_block_buf_.clear();
+    cold_active_block_start_ = cold_logical_offset_;
+  }
   return Status::OK();
 }
 
@@ -564,9 +614,14 @@ Status VLogManager::WriteColdIndexAndFooterLocked() {
   if (!current_cold_writer_ || !current_cold_segment_) {
     return Status::IOError("VLogManager: cold writer not open");
   }
+  std::vector<ColdBlockMeta> blocks;
+  {
+    std::shared_lock<std::shared_mutex> block_lock(
+        current_cold_segment_->blocks_mutex);
+    blocks = current_cold_segment_->blocks;
+  }
   std::string index;
   PutFixed32(&index, kColdLogIndexMagic);
-  const auto& blocks = current_cold_segment_->blocks;
   PutFixed32(&index, static_cast<uint32_t>(blocks.size()));
   for (const auto& block : blocks) {
     PutFixed64(&index, block.logical_start);
@@ -596,72 +651,61 @@ Status VLogManager::WriteColdIndexAndFooterLocked() {
 }
 
 Status VLogManager::FinalizeCurrentColdSegmentLocked(bool reopen_direct) {
-  if (current_cold_finalized_) {
-    return Status::OK();
-  }
-  if (!current_cold_writer_ || !current_cold_segment_) {
-    return Status::OK();
-  }
-  Status s = FlushActiveColdBlockLocked();
-  if (!s.ok()) {
-    return s;
-  }
-  s = WriteColdIndexAndFooterLocked();
-  if (!s.ok()) {
-    return s;
-  }
-  // fsync 后再关闭 writer，确保后续可能以 O_DIRECT 重新打开时数据已持久化
-  s = current_cold_writer_->Flush();
-  if (!s.ok() && !s.IsNotSupported()) {
-    return s;
-  }
-  s = current_cold_writer_->Sync();
-  if (!s.ok() && !s.IsNotSupported()) {
-    return s;
-  }
-  s = current_cold_writer_->Close();
-  if (!s.ok()) {
-    return s;
-  }
-  current_cold_writer_.reset();
-  current_cold_finalized_ = true;
-  if (reopen_direct && use_direct_reads_) {
-    Status seal_s = SealCurrentColdSegmentReaderLocked();
-    if (!seal_s.ok()) {
-      std::fprintf(
-          stderr,
-          "[HaLog][VLogManager] WARN: failed to reopen sealed cold log %s "
-          "with O_DIRECT: %s; keeping existing reader\n",
-          GetColdLogFileName(current_cold_file_number_).c_str(),
-          seal_s.ToString().c_str());
+  std::unique_ptr<ColdSealTask> task;
+  Status status = Status::OK();
+  {
+    std::lock_guard<std::mutex> lock(cold_mutex_);
+    if (current_cold_writer_ && current_cold_segment_ &&
+        !current_cold_finalized_) {
+      status = FlushActiveColdBlockLocked();
+      if (status.ok()) {
+        status = WriteColdIndexAndFooterLocked();
+      }
+      if (status.ok()) {
+        uint64_t file_number = 0;
+        {
+          std::shared_lock<std::shared_mutex> active_rlock(cold_active_mutex_);
+          file_number = current_cold_file_number_;
+        }
+        task = std::make_unique<ColdSealTask>();
+        task->file_number = file_number;
+        task->path = GetColdLogFileName(file_number);
+        task->segment = current_cold_segment_;
+        task->writer = std::move(current_cold_writer_);
+        task->reopen_direct = reopen_direct;
+        current_cold_finalized_ = true;
+      }
+    } else if (!current_cold_writer_ || !current_cold_segment_) {
+      current_cold_finalized_ = true;
     }
   }
-  return Status::OK();
+  if (!status.ok()) {
+    std::lock_guard<std::mutex> lock(cold_mutex_);
+    if (current_cold_writer_) {
+      current_cold_writer_->Close().PermitUncheckedError();
+      current_cold_writer_.reset();
+    }
+    current_cold_finalized_ = true;
+  }
+
+  Status enqueue_status = Status::OK();
+  if (task) {
+    enqueue_status = EnqueueColdSealTask(std::move(*task));
+  }
+  // 置停机标志、唤醒并等待队列内所有封口任务完成，然后 join 后台线程。
+  // 此处不持有 cold_mutex_，后台任务也无需请求 cold_mutex_。
+  StopAndJoinColdSealThread();
+  if (!enqueue_status.ok()) {
+    return enqueue_status;
+  }
+  if (!status.ok()) {
+    return status;
+  }
+  return GetColdSealError();
 }
 
-Status VLogManager::SealCurrentColdSegmentReaderLocked() {
-  if (!current_cold_segment_) {
-    return Status::OK();
-  }
-  const std::string path = GetColdLogFileName(current_cold_file_number_);
-  std::unique_ptr<RandomAccessFile> new_reader;
-  Status s = OpenSealedReader(path, &new_reader);
-  if (!s.ok()) {
-    return s;
-  }
-  auto new_segment = std::make_shared<ColdSegment>();
-  new_segment->reader = std::move(new_reader);
-  new_segment->blocks = current_cold_segment_->blocks;
-  {
-    std::unique_lock<std::shared_mutex> rlock(cold_readers_mutex_);
-    cold_readers_[current_cold_file_number_] = new_segment;
-  }
-  current_cold_segment_ = new_segment;
-  return Status::OK();
-}
-
-Status VLogManager::CreateNewColdSegmentLocked() {
-  const std::string path = GetColdLogFileName(current_cold_file_number_);
+Status VLogManager::CreateNewColdSegmentLocked(uint64_t file_number) {
+  const std::string path = GetColdLogFileName(file_number);
   EnvOptions opts;
   std::unique_ptr<WritableFile> writer;
   std::unique_ptr<RandomAccessFile> reader;
@@ -675,28 +719,262 @@ Status VLogManager::CreateNewColdSegmentLocked() {
     return s;
   }
   auto segment = std::make_shared<ColdSegment>();
-  segment->reader = std::move(reader);
+  segment->reader = std::shared_ptr<RandomAccessFile>(std::move(reader));
   {
     std::unique_lock<std::shared_mutex> rlock(cold_readers_mutex_);
-    cold_readers_[current_cold_file_number_] = segment;
+    cold_readers_[file_number] = segment;
   }
-  current_cold_segment_ = segment;
   current_cold_writer_ = std::move(writer);
-  cold_logical_offset_ = 0;
-  cold_active_block_start_ = 0;
+  current_cold_segment_ = segment;
   cold_physical_offset_ = 0;
-  active_block_buf_.clear();
   current_cold_finalized_ = false;
+  {
+    std::unique_lock<std::shared_mutex> active_wlock(cold_active_mutex_);
+    current_cold_file_number_ = file_number;
+    cold_logical_offset_ = 0;
+    cold_active_block_start_ = 0;
+    active_block_buf_.clear();
+  }
   return Status::OK();
 }
 
-Status VLogManager::RotateColdLogLocked() {
-  Status s = FinalizeCurrentColdSegmentLocked(/*reopen_direct=*/true);
+Status VLogManager::RotateColdLogLocked(
+    std::unique_ptr<ColdSealTask>* out_task) {
+  if (out_task == nullptr) {
+    return Status::InvalidArgument("VLogManager: out_task is nullptr");
+  }
+  out_task->reset();
+  if (!current_cold_writer_ || !current_cold_segment_) {
+    return Status::IOError("VLogManager: cold writer not open");
+  }
+
+  // 1. 活跃块落盘 + 写入 BlockIndex/Footer（小数据量写页缓存，保证已封口段
+  //    通过其既有 buffered reader 立即可见全部数据、元数据）。
+  Status s = FlushActiveColdBlockLocked();
   if (!s.ok()) {
     return s;
   }
-  current_cold_file_number_++;
-  return CreateNewColdSegmentLocked();
+  s = WriteColdIndexAndFooterLocked();
+  if (!s.ok()) {
+    return s;
+  }
+
+  // 2. 打包待封口任务：writer 所有权移出，后续 Flush/Sync/Close/O_DIRECT 重开
+  //    全部在 cold_mutex_ 之外由后台封口线程执行。
+  uint64_t old_file_number = 0;
+  {
+    std::shared_lock<std::shared_mutex> active_rlock(cold_active_mutex_);
+    old_file_number = current_cold_file_number_;
+  }
+  auto task = std::make_unique<ColdSealTask>();
+  task->file_number = old_file_number;
+  task->path = GetColdLogFileName(old_file_number);
+  task->segment = current_cold_segment_;
+  task->writer = std::move(current_cold_writer_);
+  task->reopen_direct = true;
+  current_cold_finalized_ = true;
+
+  // 3. 立即切换并打开新的活跃 Cold 段（重置 active 状态），随后调用方
+  //    释放 cold_mutex_ 并入队等待背压。
+  const uint64_t new_file_number = old_file_number + 1;
+  s = CreateNewColdSegmentLocked(new_file_number);
+  if (!s.ok()) {
+    // 新段创建失败：旧段 writer 仍在 task 中，关闭以避免 fd/句柄泄漏。
+    if (task->writer) {
+      task->writer->Close().PermitUncheckedError();
+      task->writer.reset();
+    }
+    return s;
+  }
+  *out_task = std::move(task);
+  return Status::OK();
+}
+
+bool VLogManager::FindColdBlockInSegment(const ColdSegment& segment,
+                                         uint64_t logical_offset,
+                                         uint32_t size,
+                                         ColdBlockMeta* out) const {
+  if (out == nullptr) {
+    return false;
+  }
+  std::shared_lock<std::shared_mutex> block_lock(segment.blocks_mutex);
+  const auto& blocks = segment.blocks;
+  if (blocks.empty()) {
+    return false;
+  }
+  auto it = std::upper_bound(
+      blocks.begin(), blocks.end(), logical_offset,
+      [](uint64_t offset, const ColdBlockMeta& block) {
+        return offset < block.logical_start;
+      });
+  if (it == blocks.begin()) {
+    return false;
+  }
+  --it;
+  if (logical_offset < it->logical_start) {
+    return false;
+  }
+  const uint64_t internal = logical_offset - it->logical_start;
+  if (internal + size > it->uncompressed_size) {
+    return false;
+  }
+  *out = *it;
+  return true;
+}
+
+std::shared_ptr<RandomAccessFile> VLogManager::GetColdSegmentReader(
+    const ColdSegment& segment) const {
+  std::lock_guard<std::mutex> lock(segment.reader_mutex);
+  return segment.reader;
+}
+
+void VLogManager::ReplaceColdSegmentReader(
+    const std::shared_ptr<ColdSegment>& segment,
+    std::shared_ptr<RandomAccessFile> reader) {
+  if (!segment) {
+    return;
+  }
+  std::shared_ptr<RandomAccessFile> old_reader;
+  {
+    std::lock_guard<std::mutex> lock(segment->reader_mutex);
+    old_reader = std::move(segment->reader);
+    segment->reader = std::move(reader);
+  }
+  // 旧 reader 若正被读线程通过 shared_ptr 持有，fd 会延迟到读完才关闭。
+  old_reader.reset();
+}
+
+void VLogManager::ColdSealLoop() {
+  while (true) {
+    ColdSealTask task;
+    bool has_task = false;
+    {
+      std::unique_lock<std::mutex> lock(cold_seal_mutex_);
+      cold_seal_cv_.wait(lock, [this]() {
+        return !cold_seal_queue_.empty() || cold_seal_stop_;
+      });
+      if (!cold_seal_queue_.empty()) {
+        task = std::move(cold_seal_queue_.front());
+        cold_seal_queue_.pop_front();
+        has_task = true;
+      } else if (cold_seal_stop_) {
+        break;
+      }
+    }
+    if (!has_task) {
+      continue;
+    }
+    ExecuteColdSealTask(std::move(task));
+    {
+      std::lock_guard<std::mutex> lock(cold_seal_mutex_);
+      if (cold_seal_pending_count_ > 0) {
+        --cold_seal_pending_count_;
+      }
+      if (cold_seal_pending_count_ == 0) {
+        cold_seal_idle_cv_.notify_all();
+      }
+      // 唤醒因有界队列满而背压等待的写线程
+      cold_seal_cv_.notify_all();
+    }
+  }
+}
+
+void VLogManager::ExecuteColdSealTask(ColdSealTask task) {
+  Status first_error = Status::OK();
+  auto record_error = [&first_error](const Status& s) {
+    if (first_error.ok() && !s.ok() && !s.IsNotSupported()) {
+      first_error = s;
+    }
+  };
+
+  if (task.writer) {
+    record_error(task.writer->Flush());
+    record_error(task.writer->Sync());
+    record_error(task.writer->Close());
+    task.writer.reset();
+  }
+  if (!first_error.ok()) {
+    RecordColdSealError(first_error);
+  }
+
+  if (task.reopen_direct && use_direct_reads_ && first_error.ok()) {
+    EnvOptions direct_opts;
+    direct_opts.use_direct_reads = true;
+    std::unique_ptr<RandomAccessFile> direct_reader;
+    Status ds = env_->NewRandomAccessFile(task.path, &direct_reader,
+                                          direct_opts);
+    if (ds.ok()) {
+      ReplaceColdSegmentReader(
+          task.segment,
+          std::shared_ptr<RandomAccessFile>(std::move(direct_reader)));
+    } else {
+      std::fprintf(
+          stderr,
+          "[HaLog][VLogManager] WARN: failed to reopen sealed cold log %s "
+          "with O_DIRECT: %s; keeping existing buffered reader\n",
+          task.path.c_str(), ds.ToString().c_str());
+    }
+  }
+}
+
+Status VLogManager::EnqueueColdSealTask(ColdSealTask&& task) {
+  {
+    std::unique_lock<std::mutex> lock(cold_seal_mutex_);
+    cold_seal_cv_.wait(lock, [this]() {
+      return cold_seal_stop_ ||
+             cold_seal_pending_count_ < kMaxPendingColdSeals;
+    });
+    if (cold_seal_stop_) {
+      lock.unlock();
+      if (task.writer) {
+        task.writer->Close().PermitUncheckedError();
+        task.writer.reset();
+      }
+      return Status::ShutdownInProgress(
+          "VLogManager: cold seal thread is stopped");
+    }
+    cold_seal_queue_.push_back(std::move(task));
+    ++cold_seal_pending_count_;
+  }
+  cold_seal_cv_.notify_all();
+  return Status::OK();
+}
+
+void VLogManager::StopAndJoinColdSealThread() {
+  {
+    std::lock_guard<std::mutex> lock(cold_seal_mutex_);
+    cold_seal_stop_ = true;
+  }
+  cold_seal_cv_.notify_all();
+  if (cold_seal_thread_.joinable()) {
+    cold_seal_thread_.join();
+  }
+}
+
+void VLogManager::WaitForPendingColdSeals() {
+  std::unique_lock<std::mutex> lock(cold_seal_mutex_);
+  cold_seal_idle_cv_.wait(lock, [this]() {
+    return cold_seal_pending_count_ == 0;
+  });
+}
+
+Status VLogManager::GetColdSealError() const {
+  if (!cold_seal_has_error_.load(std::memory_order_acquire)) {
+    return Status::OK();
+  }
+  std::lock_guard<std::mutex> lock(cold_seal_error_mutex_);
+  return cold_seal_error_status_;
+}
+
+void VLogManager::RecordColdSealError(const Status& s) {
+  if (s.ok()) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(cold_seal_error_mutex_);
+  if (cold_seal_error_status_.ok()) {
+    cold_seal_error_status_ = s;
+  }
+  cold_seal_has_error_.store(true, std::memory_order_release);
 }
 
 Status VLogManager::OpenColdReaderIfNeeded(uint64_t file_number) {
@@ -798,7 +1076,7 @@ Status VLogManager::OpenColdReaderIfNeeded(uint64_t file_number) {
   if (!is.empty()) {
     return Status::Corruption("VLogManager: trailing bytes in cold log index");
   }
-  segment->reader = std::move(reader);
+  segment->reader = std::shared_ptr<RandomAccessFile>(std::move(reader));
   cold_readers_[file_number] = segment;
   return Status::OK();
 }

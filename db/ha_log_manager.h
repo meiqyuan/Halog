@@ -18,13 +18,16 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -54,13 +57,17 @@ class VLogManager {
   static constexpr uint32_t kColdLogFooterMagic = 0x48414C47U;  // "HALG"
   static constexpr size_t kColdLogFooterSize = 20;
   static constexpr uint32_t kColdLogIndexMagic = 0x48414958U;  // "HAIX"
+  // 异步封口队列上限（最多 4 个待落盘段，约 256MB），用于限制脏页堆积
+  static constexpr size_t kMaxPendingColdSeals = 4;
 
   // 在 dir 目录下管理 halog_hot_*.vlog 与 halog_cold_*.vlog。
   // use_direct_reads: 已封口（不可变）的 .vlog 文件使用 O_DIRECT 读取，
   // 活跃（仍可写）文件保持 buffered 读并设置 POSIX_FADV_RANDOM。
+  // cold_rotation_size: Cold 段轮换阈值，默认 64MB，主要供测试降低阈值。
   explicit VLogManager(Env* env, const std::string& dir,
                        CompressionType cold_compression = kNoCompression,
-                       bool use_direct_reads = false);
+                       bool use_direct_reads = false,
+                       uint64_t cold_rotation_size = kColdLogRotationSize);
   ~VLogManager();
 
   VLogManager(const VLogManager&) = delete;
@@ -99,6 +106,7 @@ class VLogManager {
     return current_hot_file_number_;
   }
   uint64_t GetCurrentColdFileNumber() const {
+    std::shared_lock<std::shared_mutex> lock(cold_active_mutex_);
     return current_cold_file_number_;
   }
 
@@ -141,8 +149,29 @@ class VLogManager {
   };
 
   struct ColdSegment {
-    std::unique_ptr<RandomAccessFile> reader;
+    // reader 使用 shared_ptr 托管：替换为 O_DIRECT reader 时，正在 pread() 的
+    // 读线程仍持有旧 reader 的 shared_ptr，旧 fd 不会被提前关闭。
+    mutable std::mutex reader_mutex;
+    std::shared_ptr<RandomAccessFile> reader;
+    // 活跃段会在每次 16KB 块落盘时追加 blocks，读线程与写线程通过读写锁共享
+    mutable std::shared_mutex blocks_mutex;
     std::vector<ColdBlockMeta> blocks;
+  };
+
+  // 独立于业务锁的 Cold 段封口任务：后台线程在无 cold_mutex_ 状态下执行
+  // Flush -> Sync -> Close -> (可选) O_DIRECT 重开并替换段 reader。
+  struct ColdSealTask {
+    uint64_t file_number = 0;
+    std::string path;
+    std::shared_ptr<ColdSegment> segment;
+    std::unique_ptr<WritableFile> writer;
+    bool reopen_direct = false;
+
+    ColdSealTask() = default;
+    ColdSealTask(ColdSealTask&&) noexcept = default;
+    ColdSealTask& operator=(ColdSealTask&&) noexcept = default;
+    ColdSealTask(const ColdSealTask&) = delete;
+    ColdSealTask& operator=(const ColdSealTask&) = delete;
   };
 
   struct PendingHotLogDeletion {
@@ -160,16 +189,36 @@ class VLogManager {
 
   // 以下 Cold 辅助函数调用时需持有 cold_mutex_
   Status FlushActiveColdBlockLocked();
-  // reopen_direct=true 时在关闭 writer / fsync 后，将已封口段 reader
-  // 重新以 O_DIRECT 打开（失败则降级为 buffered + POSIX_FADV_RANDOM）。
+  // 同步关闭当前 Cold 段：写入索引/Footer 后将封口任务排入后台队列并
+  // 停止/等待/join 封口线程（调用方不得持有 cold_mutex_）。
   Status FinalizeCurrentColdSegmentLocked(bool reopen_direct = false);
   Status WriteColdIndexAndFooterLocked();
-  Status CreateNewColdSegmentLocked();
-  Status RotateColdLogLocked();
+  Status CreateNewColdSegmentLocked(uint64_t file_number);
+  // 仅完成活跃块落盘与 Index/Footer 写入，将 writer/segment 打包进 task，
+  // 并立即切换/打开下一代活跃段；Flush/Sync/Close/O_DIRECT 重开由后台线程执行。
+  Status RotateColdLogLocked(std::unique_ptr<ColdSealTask>* out_task);
 
   // reader 懒打开（分别需持有 hot_readers_mutex_ / cold_readers_mutex_ 独占锁）
   Status OpenColdReaderIfNeeded(uint64_t file_number);
   Status OpenHotReaderIfNeeded(uint64_t file_number);
+
+  // Cold 段查找/reader 句柄访问辅助
+  bool FindColdBlockInSegment(const ColdSegment& segment,
+                              uint64_t logical_offset, uint32_t size,
+                              ColdBlockMeta* out) const;
+  std::shared_ptr<RandomAccessFile> GetColdSegmentReader(
+      const ColdSegment& segment) const;
+  void ReplaceColdSegmentReader(const std::shared_ptr<ColdSegment>& segment,
+                                std::shared_ptr<RandomAccessFile> reader);
+
+  // 后台封口线程与有界队列
+  void ColdSealLoop();
+  void ExecuteColdSealTask(ColdSealTask task);
+  Status EnqueueColdSealTask(ColdSealTask&& task);
+  void StopAndJoinColdSealThread();
+  void WaitForPendingColdSeals();
+  Status GetColdSealError() const;
+  void RecordColdSealError(const Status& s);
 
   // 活跃文件：buffered 打开并设置 POSIX_FADV_RANDOM
   Status OpenBufferedReader(const std::string& path,
@@ -183,22 +232,20 @@ class VLogManager {
   // 并校验 EOF 短读 / 返回实际字节数。
   Status ReadExact(const RandomAccessFile& reader, uint64_t offset, size_t len,
                    std::string* result) const;
-  // 将 current_cold_segment_ 的 reader 替换为已封口 reader（持 cold_mutex_）
-  Status SealCurrentColdSegmentReaderLocked();
-
   bool CompressColdBlock(const Slice& raw, CompressionType type,
                          std::string* out, CompressionType* used_type) const;
   Status DecompressColdBlock(CompressionType type, const std::string& data,
                              std::string* out) const;
-  Status ReadColdBlockFromSegment(const ColdSegment& segment,
-                                  const ColdBlockMeta& block,
-                                  uint64_t internal_offset, uint32_t size,
-                                  std::string* result) const;
+  Status ReadColdBlockFromSegment(
+      const std::shared_ptr<RandomAccessFile>& reader,
+      const ColdBlockMeta& block, uint64_t internal_offset, uint32_t size,
+      std::string* result) const;
 
   Env* const env_;
   const std::string dir_;
   CompressionType cold_compression_ = kNoCompression;
   const bool use_direct_reads_ = false;
+  const uint64_t cold_rotation_size_ = kColdLogRotationSize;
   // Put 路由阈值缓存：默认 7.0，配合写入路径严格大于判断 (heat > tau_up)
   // 等价于历史 hot_threshold=8 (heat >= 8)。
   std::atomic<double> cached_tau_up_{7.0};
@@ -213,10 +260,15 @@ class VLogManager {
   std::map<uint64_t, std::shared_ptr<RandomAccessFile>> hot_readers_;
 
   // --- Cold Log ---
+  // current_cold_file_number_ / cold_logical_offset_ / active_block_buf_ /
+  // cold_active_block_start_ 由 cold_active_mutex_ 保护，ReadCold 只短暂持读锁
+  // 检查/读取活跃块，不接触 cold_mutex_ 或封口 I/O。
   uint64_t current_cold_file_number_ = 1;
+  mutable std::shared_mutex cold_active_mutex_;
   std::mutex cold_mutex_;
   mutable std::shared_mutex cold_readers_mutex_;
-  // 包含当前活跃段与所有历史冷段（历史段首次读取时懒加载）
+  // 包含当前活跃段与所有历史冷段（历史段首次读取时懒加载）；
+  // 段在排队/封口期间始终保留在表中，仅替换其 reader 句柄。
   std::map<uint64_t, std::shared_ptr<ColdSegment>> cold_readers_;
   std::unique_ptr<WritableFile> current_cold_writer_;
   std::shared_ptr<ColdSegment> current_cold_segment_;
@@ -225,6 +277,18 @@ class VLogManager {
   uint64_t cold_physical_offset_ = 0;
   std::string active_block_buf_;
   bool current_cold_finalized_ = false;
+
+  // 单后台封口线程与有界待封口队列
+  std::deque<ColdSealTask> cold_seal_queue_;
+  mutable std::mutex cold_seal_mutex_;
+  std::condition_variable cold_seal_cv_;
+  std::condition_variable cold_seal_idle_cv_;
+  size_t cold_seal_pending_count_ = 0;
+  bool cold_seal_stop_ = false;
+  std::thread cold_seal_thread_;
+  mutable std::mutex cold_seal_error_mutex_;
+  Status cold_seal_error_status_;
+  std::atomic<bool> cold_seal_has_error_{false};
 
   // --- Hot Log 引用统计 / 延迟回收 ---
   std::atomic<uint64_t> hot_vlog_live_bytes_{0};
